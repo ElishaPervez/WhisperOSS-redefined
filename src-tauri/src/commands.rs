@@ -4,7 +4,9 @@
 
 use tauri::{Manager, State};
 
-use crate::{applog, audio, autostart, config, gemini, groq, keys, pipeline, state::AppState};
+use crate::{
+    applog, audio, autostart, config, gemini, groq, keys, phonon, pipeline, state::AppState,
+};
 
 /// Only three themes are valid; anything else falls back to "auto".
 pub fn normalize_theme(value: &str) -> String {
@@ -45,6 +47,8 @@ pub fn has_api_key(state: State<AppState>) -> bool {
     match provider {
         config::TranscriptionProvider::Groq => !state.groq_key.lock().unwrap().is_empty(),
         config::TranscriptionProvider::Gemini => !state.gemini_key.lock().unwrap().is_empty(),
+        // The local server needs no user key.
+        config::TranscriptionProvider::Phonon => true,
     }
 }
 
@@ -52,12 +56,15 @@ pub fn has_api_key(state: State<AppState>) -> bool {
 pub fn set_transcription_provider(state: State<AppState>, value: String) {
     let provider = if value.eq_ignore_ascii_case("gemini") {
         config::TranscriptionProvider::Gemini
+    } else if value.eq_ignore_ascii_case("phonon") {
+        config::TranscriptionProvider::Phonon
     } else {
         config::TranscriptionProvider::Groq
     };
     state.config.lock().unwrap().transcription_provider = provider;
     persist(&state);
     pipeline::sync_gemini_prewarm(&state);
+    pipeline::sync_phonon_server(&state);
     applog::log("setting-transcription-provider-changed");
 }
 
@@ -76,6 +83,12 @@ fn sanitized_model(value: &str, fallback: &str) -> String {
 
 #[tauri::command]
 pub fn set_provider_model(state: State<AppState>, provider: String, value: String) {
+    // The Phonon model is fixed; letting "phonon" fall through to the Groq
+    // branch would overwrite the stored Groq model.
+    if provider.eq_ignore_ascii_case("phonon") {
+        applog::log("setting-transcription-model-ignored-phonon");
+        return;
+    }
     let mut cfg = state.config.lock().unwrap();
     if provider.eq_ignore_ascii_case("gemini") {
         cfg.gemini_model = sanitized_model(&value, config::DEFAULT_GEMINI_MODEL);
@@ -183,6 +196,10 @@ pub fn save_provider_key(
     provider: String,
     key: String,
 ) -> Result<(), String> {
+    // Checked before the fallback so a "phonon" key can never land in Groq's entry.
+    if provider.eq_ignore_ascii_case("phonon") {
+        return Err("Phonon doesn't use a key".into());
+    }
     let provider = if provider.eq_ignore_ascii_case("gemini") {
         config::TranscriptionProvider::Gemini
     } else {
@@ -242,7 +259,61 @@ fn save_key(
                 Err(gemini::GeminiError::Server(_)) => Err("Google error, try again".into()),
             }
         }
+        config::TranscriptionProvider::Phonon => Err("Phonon doesn't use a key".into()),
     }
+}
+
+/// The local server as the settings window sees it. `runtime_present` is
+/// separate from `state` because a stopped server (another provider selected)
+/// stays "stopped" even when its folder is gone.
+#[derive(serde::Serialize)]
+pub struct PhononStatus {
+    pub state: phonon::ServerState,
+    pub detail: String,
+    pub runtime_dir: String,
+    pub runtime_present: bool,
+}
+
+fn phonon_status(state: &AppState) -> PhononStatus {
+    let runtime_dir = state.config.lock().unwrap().phonon_runtime_dir.clone();
+    let status = state.phonon.status();
+    PhononStatus {
+        state: status.state,
+        detail: status.detail,
+        runtime_present: phonon::runtime_present(std::path::Path::new(&runtime_dir)),
+        runtime_dir,
+    }
+}
+
+#[tauri::command]
+pub fn get_phonon_status(state: State<AppState>) -> PhononStatus {
+    phonon_status(&state)
+}
+
+/// Pasted paths often arrive padded and wrapped in quotes (Explorer's
+/// "Copy as path"); a blank value means "use the default".
+fn sanitize_runtime_dir(value: &str) -> String {
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
+        .trim();
+    if value.is_empty() {
+        config::DEFAULT_PHONON_RUNTIME_DIR.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+#[tauri::command]
+pub fn set_phonon_runtime_dir(state: State<AppState>, value: String) -> PhononStatus {
+    state.config.lock().unwrap().phonon_runtime_dir = sanitize_runtime_dir(&value);
+    persist(&state);
+    // start() relaunches the server when the folder differs from the running one.
+    pipeline::sync_phonon_server(&state);
+    applog::log("setting-phonon-runtime-dir-changed");
+    phonon_status(&state)
 }
 
 #[tauri::command]
@@ -329,6 +400,21 @@ mod tests {
         assert_eq!(500u32.clamp(0, 2000), 500);
         assert_eq!(2500u32.clamp(0, 2000), 2000);
         assert_eq!(0u32.clamp(0, 2000), 0);
+    }
+
+    #[test]
+    fn runtime_dir_is_trimmed_unquoted_and_defaulted() {
+        assert_eq!(
+            sanitize_runtime_dir(r"  D:\phonon-runtime  "),
+            r"D:\phonon-runtime"
+        );
+        assert_eq!(
+            sanitize_runtime_dir(r#" "D:\my models\phonon-runtime" "#),
+            r"D:\my models\phonon-runtime"
+        );
+        assert_eq!(sanitize_runtime_dir(""), config::DEFAULT_PHONON_RUNTIME_DIR);
+        assert_eq!(sanitize_runtime_dir("   "), config::DEFAULT_PHONON_RUNTIME_DIR);
+        assert_eq!(sanitize_runtime_dir(r#""""#), config::DEFAULT_PHONON_RUNTIME_DIR);
     }
 }
 

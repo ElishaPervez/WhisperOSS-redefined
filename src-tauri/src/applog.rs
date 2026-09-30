@@ -24,7 +24,12 @@ fn log_path() -> Option<PathBuf> {
 }
 
 /// Best-effort: logging must never crash or block the pipeline.
+/// No-op under `cargo test`, so tests never write fake events into the
+/// user's real %APPDATA%\WhisperOSS\log.txt.
 pub fn log(event: &str) {
+    if cfg!(test) {
+        return;
+    }
     let Some(path) = log_path() else { return };
     if fs::metadata(&path).map(|m| over_cap(m.len())).unwrap_or(false) {
         let _ = fs::write(&path, b"");

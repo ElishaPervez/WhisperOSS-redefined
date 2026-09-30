@@ -4,13 +4,19 @@ const { listen } = window.__TAURI__.event;
 
 const win = getCurrentWindow();
 document.getElementById("min").onclick = () => win.minimize();
-document.getElementById("close").onclick = () => win.hide();
+document.getElementById("close").onclick = () => {
+  stopPhononPolling();
+  win.hide();
+};
 
 const el = (id) => document.getElementById(id);
 let vocabularyWords = [];
 let currentProvider = "groq";
 let providerModels = { groq: "whisper-large-v3-turbo", gemini: "gemini-3.5-transcribe-live" };
 let keyStatus = { groq: false, gemini: false };
+let phononTimer = null;
+let phononBusy = false;
+let phononGen = 0; // bumps on every start so a stale check can't stop a newer poll
 
 const PROVIDERS = {
   groq: {
@@ -25,6 +31,8 @@ const PROVIDERS = {
     keyPlaceholder: "AIza...",
     rejected: "Google rejected this key, paste a new one",
   },
+  // Local model: no key, no model name, no vocabulary, no AI formatting.
+  phonon: { local: true },
 };
 
 function paintToggle(node, on) {
@@ -44,9 +52,20 @@ function paintProviderSettings() {
     button.classList.toggle("active", button.dataset.provider === currentProvider);
   }
   const meta = PROVIDERS[currentProvider];
+  const local = Boolean(meta.local);
+  el("key-row").hidden = local;
+  el("model-row").hidden = local;
+  el("phonon-row").hidden = !local;
+  el("formatter-note").textContent = local ? "· off with Phonon, text stays on this PC" : "";
+  renderVocabNote();
+  if (local) {
+    startPhononPolling();
+    return;
+  }
+  stopPhononPolling();
   el("api-key-label").textContent = meta.keyLabel;
   el("model-label").textContent = meta.modelLabel;
-  el("provider-model").value = providerModels[currentProvider];
+  el("provider-model").value = providerModels[currentProvider] ?? "";
   el("api-key").value = "";
   el("api-key").type = "password";
   if (keyStatus[currentProvider]) {
@@ -108,10 +127,82 @@ function renderVocabulary() {
   });
 
   box.appendChild(input);
-  el("vocab-note").textContent = vocabularyWords.length > 50
-    ? "Whisper reads only about the last 150 words"
-    : "";
+  renderVocabNote();
 }
+
+function renderVocabNote() {
+  let note = "";
+  if (currentProvider === "phonon") note = "· Phonon ignores this list";
+  else if (vocabularyWords.length > 50) note = "Whisper reads only about the last 150 words";
+  el("vocab-note").textContent = note;
+}
+
+// --- local model (Phonon) status ---
+function paintPhononStatus(status) {
+  const node = el("phonon-status");
+  let text;
+  let kind = "";
+  if (!status.runtime_present) {
+    text = "Runtime folder not found";
+    kind = "err";
+  } else if (status.state === "ready") {
+    text = "Ready";
+    kind = "ok";
+  } else if (status.state === "loading") {
+    text = "Loading the model… (about 30–50 s)";
+  } else if (status.state === "failed") {
+    text = status.detail ? `Couldn't start · ${status.detail}` : "Couldn't start";
+    kind = "err";
+  } else if (status.state === "missing") {
+    text = "Runtime folder not found";
+    kind = "err";
+  } else {
+    text = "Not running";
+  }
+  node.textContent = `· ${text}`;
+  node.className = `keyfeedback ${kind}`;
+  // Don't overwrite a path the user is in the middle of typing.
+  const dir = el("phonon-dir");
+  if (document.activeElement !== dir) dir.value = status.runtime_dir || "";
+}
+
+async function refreshPhononStatus() {
+  if (phononBusy) return;
+  phononBusy = true;
+  const gen = phononGen;
+  try {
+    // The Rust side can hide this window on its own; stop polling then.
+    if (!(await win.isVisible())) {
+      if (gen === phononGen) stopPhononPolling();
+      return;
+    }
+    const status = await invoke("get_phonon_status");
+    if (currentProvider === "phonon") paintPhononStatus(status);
+  } catch (msg) {
+    el("phonon-status").textContent = `· ${String(msg)}`;
+    el("phonon-status").className = "keyfeedback err";
+  } finally {
+    phononBusy = false;
+  }
+}
+
+function startPhononPolling() {
+  if (phononTimer !== null) return;
+  if (currentProvider !== "phonon" || document.visibilityState !== "visible") return;
+  phononGen += 1;
+  refreshPhononStatus();
+  phononTimer = setInterval(refreshPhononStatus, 1000);
+}
+
+function stopPhononPolling() {
+  if (phononTimer !== null) clearInterval(phononTimer);
+  phononTimer = null;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") startPhononPolling();
+  else stopPhononPolling();
+});
 
 async function persistVocabulary() {
   renderVocabulary();
@@ -180,6 +271,7 @@ async function load() {
   currentProvider = cfg.transcription_provider;
   providerModels = { groq: cfg.groq_model, gemini: cfg.gemini_model };
   keyStatus = await invoke("get_key_status");
+  el("phonon-dir").value = cfg.phonon_runtime_dir || "";
   paintProviderSettings();
   renderVocabulary();
 
@@ -222,23 +314,44 @@ for (const button of el("provider").children) {
     paintProviderSettings();
     await invoke("set_transcription_provider", { value: currentProvider });
     el("status-text").textContent = `${button.textContent} selected`;
+    // Show "Loading" straight away rather than on the next poll tick.
+    if (currentProvider === "phonon") refreshPhononStatus();
   };
 }
 
 async function saveProviderModel() {
+  const provider = currentProvider;
+  if (!(provider in providerModels)) return;
   const input = el("provider-model");
   await invoke("set_provider_model", {
-    provider: currentProvider,
+    provider,
     value: input.value.trim(),
   });
   const cfg = await invoke("get_settings");
   providerModels = { groq: cfg.groq_model, gemini: cfg.gemini_model };
-  input.value = providerModels[currentProvider];
+  input.value = providerModels[currentProvider] ?? "";
   el("status-text").textContent = "Transcription model updated";
 }
 el("provider-model").onchange = saveProviderModel;
 el("provider-model").onkeydown = (event) => {
   if (event.key === "Enter") el("provider-model").blur();
+};
+
+// --- local model runtime folder ---
+el("phonon-dir").onchange = async () => {
+  const input = el("phonon-dir");
+  try {
+    const status = await invoke("set_phonon_runtime_dir", { value: input.value.trim() });
+    input.blur();
+    paintPhononStatus(status);
+    el("status-text").textContent = "Runtime folder updated";
+  } catch (msg) {
+    el("phonon-status").textContent = `· ${String(msg)}`;
+    el("phonon-status").className = "keyfeedback err";
+  }
+};
+el("phonon-dir").onkeydown = (event) => {
+  if (event.key === "Enter") el("phonon-dir").blur();
 };
 
 // --- custom vocabulary ---
@@ -262,6 +375,7 @@ el("toggle-key").onclick = () => {
   input.type = input.type === "password" ? "text" : "password";
 };
 el("save-key").onclick = async () => {
+  if (PROVIDERS[currentProvider].local) return;
   const key = el("api-key").value.trim();
   if (!key) { setKeyFeedback("Enter a key", "err"); return; }
   setKeyFeedback("Checking…", "");
@@ -308,8 +422,10 @@ el("postroll").onchange = async () => {
 // The window is hidden rather than destroyed when closed, so the webview is
 // only ever loaded once. Re-read on every open.
 listen("settings-shown", async ({ payload }) => {
+  stopPhononPolling(); // load() restarts it fresh if Phonon is selected
   await load();
-  if (payload) {
+  // Phonon has no key box, so there is nothing to focus or ask for.
+  if (payload && !PROVIDERS[currentProvider].local) {
     const input = el("api-key");
     input.value = "";
     input.type = "password";

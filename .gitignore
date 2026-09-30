@@ -35,3 +35,7 @@ Desktop.ini
 # Documentation
 docs/
 
+
+# Local Phonon-2 GPU runtime (3.5 GB portable Python + model; see phonon-runtime/HANDOFF.md)
+/phonon-runtime/
+/phonon-runtime.zip

@@ -15,8 +15,37 @@ function showStep(n) {
   el("dot1").classList.toggle("on", n === 1);
   el("dot2").classList.toggle("on", n === 2);
   el("stepcount").textContent = `Step ${n} of 2`;
-  if (n === 2) el("api-key").focus();
+  if (n === 2) {
+    el("api-key").focus();
+    checkPhonon();
+  }
 }
+
+// Offer the local model only when its runtime folder is actually there.
+async function checkPhonon() {
+  try {
+    const status = await invoke("get_phonon_status");
+    el("phonon-option").hidden = !status.runtime_present;
+  } catch {
+    el("phonon-option").hidden = true;
+  }
+}
+
+let usingPhonon = false;
+el("use-phonon").onclick = async (e) => {
+  e.preventDefault();
+  if (usingPhonon) return;
+  usingPhonon = true;
+  setError("");
+  try {
+    await invoke("set_transcription_provider", { value: "phonon" });
+    await invoke("finish_first_run");
+  } catch (msg) {
+    setError(String(msg));
+  } finally {
+    usingPhonon = false;
+  }
+};
 
 el("get-started").onclick = () => showStep(2);
 

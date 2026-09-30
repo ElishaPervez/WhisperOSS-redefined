@@ -65,6 +65,7 @@
     display: flex; align-items: center; justify-content: space-between;
     gap: 24px;
   }
+  .row[hidden] { display: none; }
   .row + .row { border-top: 1px solid color-mix(in srgb, var(--text) 14%, transparent); }
   .row .label { font-family: var(--font-heading); font-weight: 700; font-size: 15px; }
   .row .desc { font-size: 12px; color: var(--muted); margin-top: 3px; }
@@ -98,7 +99,8 @@
   }
   .seg button + button { border-left: 1px solid var(--divider); }
   .seg button.active { background: var(--text); color: var(--bg); font-weight: 700; }
-  #provider button { min-width: 190px; }
+  #provider button { min-width: 130px; white-space: nowrap; }
+  #phonon-dir { width: 340px; }
 
   .combo-keys { display: flex; align-items: center; gap: 11px; }
 
@@ -177,10 +179,11 @@
       <div class="seg" id="provider">
         <button data-provider="gemini">Google Gemini 3.5 Transcribe</button>
         <button data-provider="groq">Groq Whisper</button>
+        <button data-provider="phonon">Phonon (this PC)</button>
       </div>
     </div>
 
-    <div class="row">
+    <div class="row" id="key-row">
       <div>
         <div class="label" id="api-key-label">Groq API key</div>
         <div class="desc">Stored locally on this PC <span class="keyfeedback" id="key-feedback"></span></div>
@@ -194,12 +197,24 @@
       </div>
     </div>
 
-    <div class="row">
+    <div class="row" id="model-row">
       <div>
         <div class="label" id="model-label">Groq model</div>
         <div class="desc">Saved separately for each provider</div>
       </div>
       <input type="text" id="provider-model" />
+    </div>
+
+    <div class="row" id="phonon-row" hidden>
+      <div>
+        <div class="label">Local model</div>
+        <div class="desc">Runs on this PC's graphics card. English only; nothing leaves the PC.</div>
+        <div class="desc">Status <span class="keyfeedback" id="phonon-status"></span></div>
+      </div>
+      <div>
+        <input type="text" id="phonon-dir" spellcheck="false" />
+        <div class="desc">Folder containing python, server and model</div>
+      </div>
     </div>
 
     <div class="row">
@@ -213,7 +228,7 @@
     <div class="row">
       <div>
         <div class="label">AI formatting</div>
-        <div class="desc">Cleans punctuation and paragraph breaks</div>
+        <div class="desc">Cleans punctuation and paragraph breaks <span class="micnote" id="formatter-note"></span></div>
       </div>
       <div class="toggle" id="formatter" role="switch"><div class="knob"></div></div>
     </div>

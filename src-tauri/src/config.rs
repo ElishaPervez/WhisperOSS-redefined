@@ -11,12 +11,16 @@ pub const DEFAULT_GROQ_MODEL: &str = "whisper-large-v3-turbo";
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-transcribe-live";
 pub const DEFAULT_PREROLL_MS: u32 = 500;
 pub const DEFAULT_POSTROLL_MS: u32 = 250;
+pub const DEFAULT_PHONON_RUNTIME_DIR: &str =
+    r"C:\projects (code)\15. WhisperOSS redefined\phonon-runtime";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptionProvider {
     Groq,
     Gemini,
+    /// Local GPU model served by the app-owned Phonon server ("Phonon (this PC)").
+    Phonon,
 }
 
 impl Default for TranscriptionProvider {
@@ -53,6 +57,10 @@ pub struct Config {
     pub preroll_ms: u32,
     /// Audio buffer in ms captured after hotkey release (eliminates last-word clipping).
     pub postroll_ms: u32,
+    /// Folder holding the Phonon runtime (python\, server\, model\). Stored
+    /// even while another provider is selected so switching back needs no
+    /// re-entry.
+    pub phonon_runtime_dir: String,
 }
 
 impl Default for Config {
@@ -71,6 +79,7 @@ impl Default for Config {
             show_live_transcript: true,
             preroll_ms: DEFAULT_PREROLL_MS,
             postroll_ms: DEFAULT_POSTROLL_MS,
+            phonon_runtime_dir: DEFAULT_PHONON_RUNTIME_DIR.into(),
         }
     }
 }
@@ -79,6 +88,10 @@ pub fn from_json(text: &str) -> Config {
     let mut config: Config = serde_json::from_str(text).unwrap_or_default();
     if config.gemini_model == "gemini-3.5-transcribe" {
         config.gemini_model = DEFAULT_GEMINI_MODEL.into();
+    }
+    // A blank folder can never launch the server; fall back to the known one.
+    if config.phonon_runtime_dir.trim().is_empty() {
+        config.phonon_runtime_dir = DEFAULT_PHONON_RUNTIME_DIR.into();
     }
     config
 }
@@ -128,6 +141,7 @@ mod tests {
         assert!(c.show_live_transcript);
         assert_eq!(c.preroll_ms, DEFAULT_PREROLL_MS);
         assert_eq!(c.postroll_ms, DEFAULT_POSTROLL_MS);
+        assert_eq!(c.phonon_runtime_dir, DEFAULT_PHONON_RUNTIME_DIR);
     }
 
     #[test]
@@ -142,6 +156,22 @@ mod tests {
         assert!(c.show_live_transcript);
         assert_eq!(c.preroll_ms, DEFAULT_PREROLL_MS);
         assert_eq!(c.postroll_ms, DEFAULT_POSTROLL_MS);
+        assert_eq!(c.phonon_runtime_dir, DEFAULT_PHONON_RUNTIME_DIR);
+    }
+
+    #[test]
+    fn phonon_provider_parses() {
+        let c = from_json(r#"{ "transcription_provider": "phonon" }"#);
+        assert_eq!(c.transcription_provider, TranscriptionProvider::Phonon);
+        assert_eq!(c.phonon_runtime_dir, DEFAULT_PHONON_RUNTIME_DIR);
+    }
+
+    #[test]
+    fn empty_phonon_runtime_dir_migrates_to_default() {
+        let c = from_json(r#"{ "phonon_runtime_dir": "   " }"#);
+        assert_eq!(c.phonon_runtime_dir, DEFAULT_PHONON_RUNTIME_DIR);
+        let c = from_json(r#"{ "phonon_runtime_dir": "" }"#);
+        assert_eq!(c.phonon_runtime_dir, DEFAULT_PHONON_RUNTIME_DIR);
     }
 
     #[test]
@@ -177,5 +207,15 @@ mod tests {
         c.preroll_ms = 400;
         c.postroll_ms = 300;
         assert_eq!(from_json(&to_json(&c)), c);
+    }
+
+    #[test]
+    fn roundtrip_phonon() {
+        let mut c = Config::default();
+        c.transcription_provider = TranscriptionProvider::Phonon;
+        c.phonon_runtime_dir = r"D:\models\phonon-runtime".into();
+        let json = to_json(&c);
+        assert!(json.contains(r#""transcription_provider": "phonon""#));
+        assert_eq!(from_json(&json), c);
     }
 }
