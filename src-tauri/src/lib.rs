@@ -12,6 +12,8 @@ mod hook;
 mod hotkey_logic;
 mod keys;
 mod overlay_state;
+mod overlay_diagnostics;
+mod overlay_window;
 mod pipeline;
 mod position;
 mod prompts;

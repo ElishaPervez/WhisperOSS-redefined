@@ -63,7 +63,7 @@ function setState(state, message) {
     setStreamText(message);
   } else if (state === "listening") {
     setStreamText("");
-    // After the next paint, so the log line means "bars are on screen".
+    // A frame callback confirms responsiveness; Windows visibility is logged separately.
     requestAnimationFrame(() => invoke("overlay_visible"));
   } else {
     setStreamText("");

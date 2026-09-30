@@ -332,9 +332,8 @@ mod tests {
     }
 }
 
-/// The overlay reports the moment the listening bars are actually painted,
-/// so hold-to-visible latency can be read straight from the log.
+/// A frame callback confirms frontend responsiveness, not on-screen visibility.
 #[tauri::command]
-pub fn overlay_visible() {
-    applog::log("overlay-listening-visible");
+pub fn overlay_visible(app: tauri::AppHandle) {
+    crate::overlay_diagnostics::snapshot(&app, "listening-frame");
 }

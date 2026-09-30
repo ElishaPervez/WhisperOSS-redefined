@@ -67,9 +67,9 @@ impl Ui {
         if !self.current(my_gen) {
             return;
         }
-        let _ = self
+        crate::overlay_diagnostics::check("emit", self
             .app
-            .emit("ui", overlay_state::ui_payload(state, message));
+            .emit("ui", overlay_state::ui_payload(state, message)));
     }
 
     fn show(&self, my_gen: u64, logical_w: f64) {
@@ -77,10 +77,21 @@ impl Ui {
             return;
         }
         if let Some(w) = self.app.get_webview_window("overlay") {
-            let _ = w.set_size(tauri::LogicalSize::new(logical_w, position::PILL_LOGICAL_H));
-            let _ = crate::position_overlay(&self.app, logical_w);
-            let _ = w.show();
+            crate::overlay_diagnostics::check("resize", w.set_size(tauri::LogicalSize::new(logical_w, position::PILL_LOGICAL_H)));
+            crate::overlay_diagnostics::check("position", crate::position_overlay(&self.app, logical_w));
+            crate::overlay_diagnostics::check("show", w.show());
+            match w.hwnd() {
+                Ok(handle) => {
+                    if let Err(error) = crate::overlay_window::restore_topmost(
+                        windows::Win32::Foundation::HWND(handle.0),
+                    ) {
+                        applog::log(&format!("overlay-restore-topmost-failed {error}"));
+                    }
+                }
+                Err(error) => applog::log(&format!("overlay-handle-failed {error}")),
+            }
         }
+        crate::overlay_diagnostics::snapshot(&self.app, "show-requested");
     }
 
     /// Fade the pill out, then hide the window. Blocking — call off-thread.
@@ -91,8 +102,9 @@ impl Ui {
             return;
         }
         if let Some(w) = self.app.get_webview_window("overlay") {
-            let _ = w.hide();
+            crate::overlay_diagnostics::check("hide", w.hide());
         }
+        crate::overlay_diagnostics::snapshot(&self.app, "hide-requested");
     }
 
     /// Error state per design: red pill sized to its message, 2 s, fade.
