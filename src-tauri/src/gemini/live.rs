@@ -18,6 +18,10 @@ const LIVE_FRAME_SAMPLES: usize = 640; // 40 ms at 16 kHz
 const LIVE_CHANNEL_CAPACITY: usize = 1_024;
 const SESSION_REFRESH_AFTER: Duration = Duration::from_secs(9 * 60);
 const FINAL_TRANSCRIPT_GRACE: Duration = Duration::from_millis(250);
+// A healthy session answers ~0.5 s after activityEnd; an overloaded one can go
+// silent indefinitely. Give up on a session after this much silence and let the
+// one-shot retry resend the utterance, instead of waiting the full request timeout.
+const FINAL_TRANSCRIPT_STALL: Duration = Duration::from_secs(3);
 const PREWARM_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
 enum LiveCommand {
@@ -101,7 +105,7 @@ struct Utterance {
     start_sent: bool,
     end_requested: bool,
     end_sent: bool,
-    end_sent_at: Option<Instant>,
+    final_wait_since: Option<Instant>,
     completion_seen_at: Option<Instant>,
     cancelled: bool,
     retry_count: usize,
@@ -121,7 +125,7 @@ impl Utterance {
             start_sent: false,
             end_requested: false,
             end_sent: false,
-            end_sent_at: None,
+            final_wait_since: None,
             completion_seen_at: None,
             cancelled: false,
             retry_count: 0,
@@ -206,8 +210,8 @@ async fn run_live_manager(
                     {
                         let text = queue.front().unwrap().transcript.text();
                         complete_front(&mut queue, Ok(text));
-                    } else if queue.front().and_then(|front| front.end_sent_at)
-                        .is_some_and(|sent_at| sent_at.elapsed() >= timeout)
+                    } else if queue.front().and_then(|front| front.final_wait_since)
+                        .is_some_and(|since| since.elapsed() >= timeout.min(FINAL_TRANSCRIPT_STALL))
                     {
                         recover_or_complete(
                             &mut session,
@@ -348,7 +352,7 @@ async fn pump_front(
                     Some(message)
                 } else {
                     front.end_sent = true;
-                    front.end_sent_at = Some(Instant::now());
+                    front.final_wait_since = Some(Instant::now());
                     front.completion_seen_at = None;
                     Some(activity_end_message())
                 }
@@ -449,6 +453,10 @@ fn handle_server_message(
             };
             let mut completed_text = None;
             let signal = if let Some(front) = queue.front_mut() {
+                if front.end_sent {
+                    // Any server message means the session is still alive.
+                    front.final_wait_since = Some(Instant::now());
+                }
                 let signal = front.transcript.ingest(&value);
                 let current_text = front.transcript.text();
                 if !current_text.is_empty() {
@@ -513,7 +521,7 @@ fn recover_or_complete(
         front.sent_samples = 0;
         front.start_sent = false;
         front.end_sent = false;
-        front.end_sent_at = None;
+        front.final_wait_since = None;
         front.completion_seen_at = None;
         front.transcript = TranscriptBuffer::default();
     } else {

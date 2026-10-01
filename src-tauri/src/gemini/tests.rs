@@ -354,6 +354,74 @@ fn live_manager_reports_when_final_transcript_never_arrives() {
 }
 
 #[test]
+fn live_manager_retries_quickly_when_server_stalls_after_speech() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let accept_until_activity_end = |listener: &TcpListener| {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut websocket = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+            let _ = websocket.read().unwrap();
+            websocket
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    r#"{"setupComplete":{}}"#.into(),
+                ))
+                .unwrap();
+            loop {
+                let value: serde_json::Value = serde_json::from_str(
+                    websocket.read().unwrap().into_text().unwrap().as_str(),
+                )
+                .unwrap();
+                if value["realtimeInput"]["activityEnd"].is_object() {
+                    break;
+                }
+            }
+            websocket
+        };
+
+        // First session stays connected but never answers, like an overloaded server.
+        let _stalled = accept_until_activity_end(&listener);
+        let mut retry = accept_until_activity_end(&listener);
+        retry
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "serverContent": {
+                        "inputTranscription": { "text": "recovered" },
+                        "turnComplete": true
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let live = GeminiLive::spawn(format!("ws://{address}/"), Duration::from_secs(15));
+    let sink = live
+        .begin(
+            LiveConfig {
+                key: "test-key".into(),
+                model: "gemini-3.5-transcribe-live".into(),
+                vocabulary: Vec::new(),
+                smart: false,
+            },
+            None,
+        )
+        .unwrap();
+    sink.push(vec![700; 1_600], 16_000);
+    let result = live
+        .finish()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .expect("retry should start well before the 15 s request timeout")
+        .unwrap();
+
+    assert_eq!(result, "recovered");
+    server.join().unwrap();
+}
+
+#[test]
 fn setup_failure_is_preserved_until_recording_finishes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
