@@ -4,7 +4,6 @@
 
 use crate::gemini::GeminiError;
 use crate::groq::GroqError;
-use crate::phonon::PhononError;
 
 pub const FADE_MS: u64 = 240;
 pub const SUCCESS_HOLD_MS: u64 = 400;
@@ -30,61 +29,6 @@ pub fn describe_gemini_error(err: &GeminiError) -> (&'static str, String) {
         GeminiError::Unauthorized => ("Invalid Google key", String::new()),
         GeminiError::Network(detail) => ("Couldn't reach Google", detail.clone()),
         GeminiError::Server(detail) => ("Google error", detail.clone()),
-    }
-}
-
-/// Unreachable/Crashed trigger a server restart in the pipeline, so the pill
-/// says so rather than asking the user to do anything.
-pub fn describe_phonon_error(err: &PhononError) -> (&'static str, String) {
-    match err {
-        PhononError::Unreachable(detail) | PhononError::Crashed(detail) => {
-            ("Local model restarting", detail.clone())
-        }
-        PhononError::Busy(detail) => ("Local model busy", detail.clone()),
-        PhononError::Rejected(detail) => ("Local model error", detail.clone()),
-    }
-}
-
-/// Why the local model couldn't take a dictation. The pipeline picks one;
-/// the wording lives here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PhononUnavailable {
-    /// Launched, still loading the model (~30-60 s).
-    Loading,
-    /// The last launch died before it finished loading; one more try is on.
-    FailedToStart,
-    /// Launches keep dying while loading; no more tries until the provider
-    /// or folder changes in Settings, which shows the detail.
-    GaveUp,
-    /// The runtime folder is missing or incomplete.
-    Missing,
-    /// Another provider was selected mid-take, so the server was shut down.
-    Stopped,
-}
-
-impl PhononUnavailable {
-    /// Shown when the take is refused.
-    pub fn message(self) -> &'static str {
-        match self {
-            PhononUnavailable::Loading => "Local model loading…",
-            PhononUnavailable::FailedToStart => "Local model failed to start",
-            PhononUnavailable::GaveUp => "Local model failed to start · see Settings",
-            PhononUnavailable::Missing => "Phonon runtime not found",
-            PhononUnavailable::Stopped => "Local model stopped",
-        }
-    }
-
-    /// Shown at the release of a press refused for this reason: the first
-    /// pill has faded by then while the user was still talking.
-    pub fn not_recorded_message(self) -> &'static str {
-        match self {
-            PhononUnavailable::Loading => "Not recorded · local model loading",
-            PhononUnavailable::FailedToStart | PhononUnavailable::GaveUp => {
-                "Not recorded · local model failed to start"
-            }
-            PhononUnavailable::Missing => "Not recorded · Phonon runtime not found",
-            PhononUnavailable::Stopped => "Not recorded · local model stopped",
-        }
     }
 }
 
@@ -119,49 +63,6 @@ mod tests {
         let (msg, detail) = describe_gemini_error(&GeminiError::Network("dns fail".into()));
         assert_eq!(msg, "Couldn't reach Google");
         assert_eq!(detail, "dns fail");
-
-        let (msg, detail) =
-            describe_phonon_error(&PhononError::Unreachable("connection refused".into()));
-        assert_eq!(msg, "Local model restarting");
-        assert_eq!(detail, "connection refused");
-
-        let (msg, detail) = describe_phonon_error(&PhononError::Crashed("HTTP 500".into()));
-        assert_eq!(msg, "Local model restarting");
-        assert_eq!(detail, "HTTP 500");
-
-        let (msg, detail) = describe_phonon_error(&PhononError::Busy("HTTP 503".into()));
-        assert_eq!(msg, "Local model busy");
-        assert_eq!(detail, "HTTP 503");
-
-        let (msg, detail) = describe_phonon_error(&PhononError::Rejected("HTTP 413".into()));
-        assert_eq!(msg, "Local model error");
-        assert_eq!(detail, "HTTP 413");
-    }
-
-    #[test]
-    fn phonon_unavailable_messages_fit_the_pill() {
-        use crate::position::{pill_width_for, PILL_MAX_LOGICAL_W};
-        let all = [
-            PhononUnavailable::Loading,
-            PhononUnavailable::FailedToStart,
-            PhononUnavailable::GaveUp,
-            PhononUnavailable::Missing,
-            PhononUnavailable::Stopped,
-        ];
-        for reason in all {
-            for message in [reason.message(), reason.not_recorded_message()] {
-                assert!(pill_width_for(message) < PILL_MAX_LOGICAL_W, "{message}");
-            }
-        }
-        assert_eq!(PhononUnavailable::Loading.message(), "Local model loading…");
-        assert_eq!(
-            PhononUnavailable::GaveUp.message(),
-            "Local model failed to start · see Settings"
-        );
-        assert_eq!(
-            PhononUnavailable::FailedToStart.not_recorded_message(),
-            "Not recorded · local model failed to start"
-        );
     }
 
     #[test]

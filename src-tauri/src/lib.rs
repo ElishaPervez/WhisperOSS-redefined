@@ -14,7 +14,6 @@ mod keys;
 mod overlay_state;
 mod overlay_diagnostics;
 mod overlay_window;
-mod phonon;
 mod pipeline;
 mod position;
 mod prompts;
@@ -57,8 +56,6 @@ pub fn run() {
             commands::finish_first_run,
             commands::microphone_status,
             commands::overlay_visible,
-            commands::get_phonon_status,
-            commands::set_phonon_runtime_dir,
         ])
         .setup(|app| {
             applog::log("app-start");
@@ -126,25 +123,18 @@ pub fn run() {
                 gemini_key.clone(),
                 audio_engine,
                 gemini_live,
-                phonon::PhononServer::new(),
             );
             app.manage(app_state.clone());
-            // Start loading the local model now so it is ready by the first
-            // dictation (the load takes tens of seconds).
-            pipeline::sync_phonon_server(&app_state);
 
             let selected_key_missing = match cfg.transcription_provider {
                 config::TranscriptionProvider::Groq => groq_key.is_empty(),
                 config::TranscriptionProvider::Gemini => gemini_key.is_empty(),
-                // The local server needs no user key, so never a first-run card.
-                config::TranscriptionProvider::Phonon => false,
             };
             if selected_key_missing {
                 applog::log("first-run-selected-provider-has-no-key");
                 match cfg.transcription_provider {
                     config::TranscriptionProvider::Groq => show_first_run(app.handle()),
                     config::TranscriptionProvider::Gemini => show_settings_at_key(app.handle()),
-                    config::TranscriptionProvider::Phonon => {}
                 }
             }
             pipeline::start(app.handle().clone(), app_state);
@@ -190,18 +180,8 @@ pub fn run() {
             applog::log("app-ready");
             Ok(())
         })
-        .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|app, event| {
-            // Clean shutdown of the local server. A crash still kills it via
-            // its kill-on-close Job Object; this is the orderly path.
-            if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app.try_state::<state::AppState>() {
-                    applog::log("phonon-server-stop-on-exit");
-                    state.phonon.stop();
-                }
-            }
-        });
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
 }
 
 fn show_settings_inner(app: &tauri::AppHandle, focus_key: bool) {

@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use crate::audio::AudioEngine;
 use crate::config::Config;
 use crate::gemini::GeminiLive;
-use crate::phonon::PhononServer;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -23,8 +22,6 @@ pub struct AppState {
     /// before it touches the pill.
     pub generation: Arc<AtomicU64>,
     pub gemini_live: GeminiLive,
-    /// The app-owned local Phonon server; running only while Phonon is selected.
-    pub phonon: PhononServer,
 }
 
 impl AppState {
@@ -34,7 +31,6 @@ impl AppState {
         gemini_key: String,
         audio: Arc<AudioEngine>,
         gemini_live: GeminiLive,
-        phonon: PhononServer,
     ) -> Self {
         AppState {
             config: Arc::new(Mutex::new(config)),
@@ -43,7 +39,6 @@ impl AppState {
             audio,
             generation: Arc::new(AtomicU64::new(0)),
             gemini_live,
-            phonon,
         }
     }
 }
