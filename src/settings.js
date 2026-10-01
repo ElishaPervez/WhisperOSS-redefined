@@ -1,6 +1,7 @@
 const { invoke } = window.__TAURI__.core;
 const { getCurrentWindow } = window.__TAURI__.window;
 const { listen } = window.__TAURI__.event;
+const { getVersion } = window.__TAURI__.app;
 
 const win = getCurrentWindow();
 document.getElementById("min").onclick = () => win.minimize();
@@ -478,5 +479,10 @@ listen("mic-changed", () => refreshMic());
 
 // A dictation finished: refresh the panel while the window is open.
 listen("dictation-recorded", () => refreshDictations());
+
+// The footer shows the version of the build that is actually running.
+getVersion().then((version) => {
+  el("app-version").textContent = `v${version}`;
+});
 
 load();
