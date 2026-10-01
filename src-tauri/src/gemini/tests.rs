@@ -220,6 +220,7 @@ fn live_manager_streams_two_utterances_over_one_connection() {
             .unwrap()
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
+            .result
             .unwrap();
         assert_eq!(result, expected);
     }
@@ -301,6 +302,7 @@ fn live_manager_streams_interim_chunks() {
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
+        .result
         .unwrap();
     assert_eq!(result, "hello world");
     server.join().unwrap();
@@ -347,7 +349,8 @@ fn live_manager_reports_when_final_transcript_never_arrives() {
         .finish()
         .unwrap()
         .recv_timeout(Duration::from_millis(500))
-        .unwrap();
+        .unwrap()
+        .result;
 
     assert!(matches!(result, Err(GeminiError::Network(_))));
     server.join().unwrap();
@@ -415,6 +418,7 @@ fn live_manager_retries_quickly_when_server_stalls_after_speech() {
         .unwrap()
         .recv_timeout(Duration::from_secs(5))
         .expect("retry should start well before the 15 s request timeout")
+        .result
         .unwrap();
 
     assert_eq!(result, "recovered");
@@ -450,7 +454,8 @@ fn setup_failure_is_preserved_until_recording_finishes() {
         .finish()
         .unwrap()
         .recv_timeout(Duration::from_secs(1))
-        .unwrap();
+        .unwrap()
+        .result;
 
     assert!(matches!(
         result,
@@ -546,6 +551,7 @@ fn live_manager_handles_speech_pauses_without_splitting_session() {
         .unwrap()
         .recv_timeout(Duration::from_millis(800))
         .unwrap()
+        .result
         .unwrap();
 
     assert_eq!(result, "speaking part one and then continuing seamlessly");
@@ -649,6 +655,7 @@ fn live_manager_sends_activity_start_and_end_wrapping_speech() {
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
+        .result
         .unwrap();
 
     assert_eq!(
@@ -692,6 +699,7 @@ fn live_service_transcribes_pcm_fixture() {
         .unwrap()
         .recv_timeout(Duration::from_secs(30))
         .unwrap()
+        .result
         .unwrap();
     assert!(!transcript.is_empty(), "Google returned no transcript");
 }
@@ -770,6 +778,7 @@ fn live_manager_prewarms_connection_before_recording() {
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
+        .result
         .unwrap();
 
     assert_eq!(result, "prewarmed instant text");
@@ -866,8 +875,165 @@ fn live_manager_prewarm_reconnects_when_config_changes() {
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
+        .result
         .unwrap();
 
     assert_eq!(result, "smart formatted text");
+    server.join().unwrap();
+}
+
+fn accept_setup_then_answer(
+    listener: &TcpListener,
+    setup_delay: Duration,
+    answer: &str,
+) -> tokio_tungstenite::tungstenite::WebSocket<std::net::TcpStream> {
+    let (tcp, _) = listener.accept().unwrap();
+    let mut websocket = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+    let _ = websocket.read().unwrap(); // setup
+    std::thread::sleep(setup_delay);
+    websocket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"setupComplete":{}}"#.into(),
+        ))
+        .unwrap();
+    loop {
+        let value: serde_json::Value =
+            serde_json::from_str(websocket.read().unwrap().into_text().unwrap().as_str())
+                .unwrap();
+        if value["realtimeInput"]["activityEnd"].is_object() {
+            break;
+        }
+    }
+    websocket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!({
+                "serverContent": {
+                    "inputTranscription": { "text": answer },
+                    "turnComplete": true
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .unwrap();
+    websocket
+}
+
+fn test_config() -> LiveConfig {
+    LiveConfig {
+        key: "test-key".into(),
+        model: "gemini-3.5-transcribe-live".into(),
+        vocabulary: Vec::new(),
+        smart: false,
+    }
+}
+
+#[test]
+fn live_report_says_reused_for_prewarmed_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let _ws = accept_setup_then_answer(&listener, Duration::ZERO, "prewarmed");
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let live = GeminiLive::spawn(format!("ws://{address}/"), Duration::from_secs(2));
+    live.warm(Some(test_config()));
+    std::thread::sleep(Duration::from_millis(150));
+
+    let sink = live.begin(test_config(), None).unwrap();
+    sink.push(vec![700; 1_600], 16_000);
+    let released = std::time::Instant::now();
+    let outcome = live
+        .finish()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    assert_eq!(outcome.result.unwrap(), "prewarmed");
+    assert!(outcome.report.connection.is_some(), "the connection used is reported");
+    assert_eq!(outcome.report.connect_after(released), None, "pre-warmed = already open");
+    assert!(outcome.report.retry.is_none());
+    server.join().unwrap();
+}
+
+#[test]
+fn live_report_says_opened_when_connection_finishes_after_release() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        // Setup is slow, so the connection is still opening when the key is released.
+        let _ws = accept_setup_then_answer(&listener, Duration::from_millis(300), "cold start");
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let live = GeminiLive::spawn(format!("ws://{address}/"), Duration::from_secs(2));
+    let sink = live.begin(test_config(), None).unwrap();
+    let released = std::time::Instant::now();
+    sink.push(vec![700; 1_600], 16_000);
+    let outcome = live
+        .finish()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    assert_eq!(outcome.result.unwrap(), "cold start");
+    let opened = outcome
+        .report
+        .connect_after(released)
+        .expect("connection was opened after release");
+    assert!(
+        opened >= Duration::from_millis(200) && opened < Duration::from_millis(1_500),
+        "connection time after release was {opened:?}"
+    );
+    assert!(outcome.report.retry.is_none());
+    server.join().unwrap();
+}
+
+#[test]
+fn live_report_says_retried_with_silence_when_first_session_stalls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        // First session swallows the utterance and never answers.
+        let (tcp, _) = listener.accept().unwrap();
+        let mut stalled = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+        let _ = stalled.read().unwrap();
+        stalled
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"setupComplete":{}}"#.into(),
+            ))
+            .unwrap();
+        loop {
+            let value: serde_json::Value =
+                serde_json::from_str(stalled.read().unwrap().into_text().unwrap().as_str())
+                    .unwrap();
+            if value["realtimeInput"]["activityEnd"].is_object() {
+                break;
+            }
+        }
+        let _retry = accept_setup_then_answer(&listener, Duration::ZERO, "recovered");
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let live = GeminiLive::spawn(format!("ws://{address}/"), Duration::from_secs(15));
+    let sink = live.begin(test_config(), None).unwrap();
+    sink.push(vec![700; 1_600], 16_000);
+    let outcome = live
+        .finish()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(6))
+        .unwrap();
+
+    assert_eq!(outcome.result.unwrap(), "recovered");
+    let retry = outcome.report.retry.expect("retry is reported");
+    assert!(retry.stalled, "retry was caused by Google going quiet");
+    assert!(
+        retry.silence >= Duration::from_millis(2_900) && retry.silence < Duration::from_secs(5),
+        "silence before retry was {:?}",
+        retry.silence
+    );
+    let took = retry.took.expect("retry's own time is reported");
+    assert!(took < Duration::from_secs(2), "retry took {took:?}");
     server.join().unwrap();
 }

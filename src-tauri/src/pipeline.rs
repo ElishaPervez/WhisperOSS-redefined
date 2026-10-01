@@ -7,12 +7,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{Emitter, Manager};
 
 use crate::{
     applog, clipboard, config, dsp, gemini, groq, hook, hotkey_logic, keys, overlay_state, position,
+    timings,
 };
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -262,6 +263,11 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                     applog::log("recording-cancel-short-tap");
                 }
                 hotkey_logic::Action::Finish { held_ms } => {
+                    let released = Instant::now();
+                    let released_unix_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
                     let Some(capture) = active_capture.take() else {
                         applog::log("recording-finish-without-active-capture");
                         continue;
@@ -280,9 +286,37 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                     let gemini_live = gemini_live.clone();
                     let state = state.clone();
                     std::thread::spawn(move || {
+                        let mut timeline = timings::Timeline::new(released);
+                        let entry = |outcome: timings::Outcome,
+                                     error: Option<&str>,
+                                     text: &str,
+                                     steps: timings::Steps,
+                                     gemini: Option<timings::GeminiDetail>| {
+                            timings::DictationTiming {
+                                id: 0,
+                                at_unix_ms: released_unix_ms,
+                                provider: match capture.provider {
+                                    config::TranscriptionProvider::Gemini => "gemini",
+                                    config::TranscriptionProvider::Groq => "groq",
+                                },
+                                mode: match capture.formatting {
+                                    Formatting::Raw => "raw",
+                                    Formatting::Casual => "casual",
+                                    Formatting::Ai => "ai",
+                                },
+                                outcome,
+                                error: error.map(str::to_string),
+                                text: text.to_string(),
+                                words: text.split_whitespace().count(),
+                                speak_ms: held_ms,
+                                steps,
+                                gemini,
+                            }
+                        };
                         if postroll_ms > 0 {
                             std::thread::sleep(Duration::from_millis(postroll_ms as u64));
                         }
+                        timeline.postroll_done(Instant::now());
                         if !ui.current(my_gen) {
                             applog::log("recording-finish-stale-after-postroll");
                             return;
@@ -298,7 +332,22 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                                 gemini_live.cancel();
                             }
                             let wanted = state.config.lock().unwrap().input_device.clone();
-                            if on_fallback_device(&wanted, &audio.active_device()) {
+                            let fallback = on_fallback_device(&wanted, &audio.active_device());
+                            if ui.current(my_gen) {
+                                let steps = timeline.finish(Instant::now());
+                                record_dictation(
+                                    &ui.app,
+                                    &state,
+                                    entry(
+                                        timings::Outcome::NothingHeard,
+                                        fallback.then_some("Check your mic"),
+                                        "",
+                                        steps,
+                                        None,
+                                    ),
+                                );
+                            }
+                            if fallback {
                                 applog::log("silent-on-fallback-device");
                                 ui.show_error(my_gen, "Check your mic");
                             } else {
@@ -321,6 +370,7 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                         }
 
                         let mut groq_client = None;
+                        let mut live_detail = None;
                         let transcript = match capture.provider {
                             config::TranscriptionProvider::Groq => {
                                 let key =
@@ -344,6 +394,11 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                                 match live_result.expect("Gemini capture has Live result") {
                                     Ok(receiver) => receiver
                                         .recv_timeout(Duration::from_secs(70))
+                                        .map(|outcome| {
+                                            live_detail =
+                                                Some(gemini_detail(&outcome.report, released));
+                                            outcome.result
+                                        })
                                         .unwrap_or_else(|_| {
                                             Err(gemini::GeminiError::Network(
                                                 "Live finalization timed out".into(),
@@ -354,6 +409,8 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                                 }
                             }
                         };
+                        let transcribed_at = Instant::now();
+                        timeline.transcription_done(transcribed_at);
 
                         match transcript {
                             Ok(_) if !ui.current(my_gen) => {
@@ -362,9 +419,25 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                             }
                             Ok(text) if text.is_empty() => {
                                 applog::log("empty-transcript");
+                                record_dictation(
+                                    &ui.app,
+                                    &state,
+                                    entry(
+                                        timings::Outcome::EmptyResult,
+                                        None,
+                                        "",
+                                        timeline.finish(transcribed_at),
+                                        live_detail,
+                                    ),
+                                );
                                 ui.fade_out_and_hide(my_gen);
                             }
                             Ok(text) => {
+                                let format_ran = match capture.formatting {
+                                    Formatting::Casual => true,
+                                    Formatting::Ai => groq_client.is_some(),
+                                    Formatting::Raw => false,
+                                };
                                 let final_text = match capture.formatting {
                                     Formatting::Casual => crate::casualize::casualize(&text),
                                     Formatting::Ai => match groq_client.as_ref() {
@@ -387,7 +460,28 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                                     },
                                     Formatting::Raw => text.clone(),
                                 };
-                                if paste(&final_text) {
+                                if format_ran {
+                                    timeline.formatting_done(Instant::now());
+                                }
+                                let (pasted, paste_end) = paste(&final_text);
+                                timeline.paste_done(paste_end);
+                                let (outcome, error) = if pasted {
+                                    (timings::Outcome::Pasted, None)
+                                } else {
+                                    (timings::Outcome::PasteFailed, Some("Couldn't paste safely"))
+                                };
+                                record_dictation(
+                                    &ui.app,
+                                    &state,
+                                    entry(
+                                        outcome,
+                                        error,
+                                        &final_text,
+                                        timeline.finish(paste_end),
+                                        live_detail,
+                                    ),
+                                );
+                                if pasted {
                                     ui.emit(my_gen, "success", "");
                                     std::thread::sleep(Duration::from_millis(
                                         overlay_state::SUCCESS_HOLD_MS,
@@ -419,6 +513,19 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                                     }
                                 };
                                 applog::log(&format!("transcribe-error {message} {detail}"));
+                                if ui.current(my_gen) {
+                                    record_dictation(
+                                        &ui.app,
+                                        &state,
+                                        entry(
+                                            timings::Outcome::Error,
+                                            Some(message),
+                                            "",
+                                            timeline.finish(transcribed_at),
+                                            live_detail,
+                                        ),
+                                    );
+                                }
                                 if unauthorized {
                                     crate::show_settings_at_key(&ui.app);
                                 }
@@ -430,6 +537,35 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
             }
         }
     });
+}
+
+/// Store one finished dictation: in-memory history (with its text), ONE
+/// numbers-only line to the log, and a nudge so an open Settings window
+/// refreshes its "Recent dictations" panel.
+fn record_dictation(
+    app: &tauri::AppHandle,
+    state: &crate::state::AppState,
+    entry: timings::DictationTiming,
+) {
+    applog::log(&timings::log_line(&entry));
+    state.dictations.lock().unwrap().push(entry);
+    let _ = app.emit_to("settings", "dictation-recorded", ());
+}
+
+fn gemini_detail(report: &gemini::LiveReport, released: Instant) -> timings::GeminiDetail {
+    let ms = |d: Duration| d.as_millis() as u64;
+    timings::GeminiDetail {
+        connect_ms: report.connect_after(released).map(ms),
+        retry: report.retry.as_ref().map(|retry| timings::RetryDetail {
+            reason: if retry.stalled {
+                timings::RetryReason::Stalled
+            } else {
+                timings::RetryReason::ConnectionLost
+            },
+            silence_ms: ms(retry.silence),
+            retry_ms: retry.took.map(ms),
+        }),
+    }
 }
 
 fn refreshed_provider_key(memory: &std::sync::Mutex<String>, provider: keys::Provider) -> String {
@@ -496,20 +632,23 @@ pub(crate) fn formatting_mode(use_formatter: bool, casual: bool) -> Formatting {
     }
 }
 
-/// Privacy paste. Returns true only if the text was staged with the privacy
-/// formats AND actually pulled by the target app.
-fn paste(text: &str) -> bool {
+/// Privacy paste. Returns false only if the text could not be staged with
+/// the privacy formats, plus the moment the paste was confirmed (or gave
+/// up) — before the clipboard-restore wait, which is not part of the
+/// user-visible paste time.
+fn paste(text: &str) -> (bool, Instant) {
     let previous = clipboard::snapshot();
     if previous.is_none() {
         applog::log("clipboard-snapshot-empty");
     }
     if !clipboard::stage(text, previous) {
         applog::log("paste-aborted-privacy-staging-failed");
-        return false;
+        return (false, Instant::now());
     }
     std::thread::sleep(Duration::from_millis(60));
     clipboard::send_ctrl_v();
     let confirmed = clipboard::wait_pasted(PASTE_CONFIRM_TIMEOUT);
+    let confirmed_at = Instant::now();
     std::thread::sleep(Duration::from_millis(250));
     clipboard::restore();
     applog::log(if confirmed {
@@ -521,7 +660,7 @@ fn paste(text: &str) -> bool {
     // The text WAS delivered to the clipboard mechanism, so count it as a
     // success for the pill (spec's error table has no entry for this; the
     // log line records it).
-    true
+    (true, confirmed_at)
 }
 
 #[cfg(test)]

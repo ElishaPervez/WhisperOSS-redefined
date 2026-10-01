@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::audio::AudioEngine;
 use crate::config::Config;
 use crate::gemini::GeminiLive;
+use crate::timings::History;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -22,6 +23,9 @@ pub struct AppState {
     /// before it touches the pill.
     pub generation: Arc<AtomicU64>,
     pub gemini_live: GeminiLive,
+    /// Recent dictations with their step timings and text. Memory only —
+    /// never written to disk.
+    pub dictations: Arc<Mutex<History>>,
 }
 
 impl AppState {
@@ -39,6 +43,7 @@ impl AppState {
             audio,
             generation: Arc::new(AtomicU64::new(0)),
             gemini_live,
+            dictations: Arc::new(Mutex::new(History::default())),
         }
     }
 }

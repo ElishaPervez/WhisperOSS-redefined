@@ -28,8 +28,48 @@ enum LiveCommand {
     Warm(Option<LiveConfig>),
     Start(LiveConfig, Option<std_mpsc::Sender<String>>),
     Audio(Vec<i16>, u32),
-    Finish(std_mpsc::Sender<Result<String, GeminiError>>),
+    Finish(std_mpsc::Sender<LiveOutcome>),
     Cancel,
+}
+
+/// What the waiter gets when an utterance finishes: the transcript (or
+/// error) plus how the connection behaved, for the timings panel.
+#[derive(Debug)]
+pub struct LiveOutcome {
+    pub result: Result<String, GeminiError>,
+    pub report: LiveReport,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LiveReport {
+    /// When the connection this utterance was sent on was being opened
+    /// (start, ready) -- by pre-warm or on demand. For a failed connect, the
+    /// span of the failed attempt.
+    pub connection: Option<(Instant, Instant)>,
+    pub retry: Option<LiveRetry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveRetry {
+    /// True when the retry was triggered by Google going silent after the
+    /// end of speech; false for a dropped or broken connection.
+    pub stalled: bool,
+    /// Silence from Google since the end of speech (or its last message)
+    /// when the retry started. Zero if speech had not ended yet.
+    pub silence: Duration,
+    /// The retry's own time, from starting it to its answer or failure.
+    pub took: Option<Duration>,
+    started: Instant,
+}
+
+impl LiveReport {
+    /// How much of the connection opening happened after `released`.
+    /// None = it was already open by then.
+    pub fn connect_after(&self, released: Instant) -> Option<Duration> {
+        let (started, ready) = self.connection?;
+        let from = started.max(released);
+        (ready > from).then(|| ready - from)
+    }
 }
 
 #[derive(Clone)]
@@ -84,7 +124,7 @@ impl GeminiLive {
         })
     }
 
-    pub fn finish(&self) -> Result<std_mpsc::Receiver<Result<String, GeminiError>>, GeminiError> {
+    pub fn finish(&self) -> Result<std_mpsc::Receiver<LiveOutcome>, GeminiError> {
         let (result_tx, result_rx) = std_mpsc::channel();
         self.tx
             .blocking_send(LiveCommand::Finish(result_tx))
@@ -111,8 +151,9 @@ struct Utterance {
     retry_count: usize,
     transcript: TranscriptBuffer,
     stream_tx: Option<std_mpsc::Sender<String>>,
-    result: Option<std_mpsc::Sender<Result<String, GeminiError>>>,
-    terminal_result: Option<Result<String, GeminiError>>,
+    result: Option<std_mpsc::Sender<LiveOutcome>>,
+    terminal_result: Option<LiveOutcome>,
+    report: LiveReport,
 }
 
 impl Utterance {
@@ -133,6 +174,7 @@ impl Utterance {
             stream_tx,
             result: None,
             terminal_result: None,
+            report: LiveReport::default(),
         }
     }
 }
@@ -143,6 +185,7 @@ type LiveSocket =
 struct LiveSession {
     socket: LiveSocket,
     config: LiveConfig,
+    connect_started: Instant,
     opened_at: Instant,
 }
 
@@ -213,10 +256,11 @@ async fn run_live_manager(
                     } else if queue.front().and_then(|front| front.final_wait_since)
                         .is_some_and(|since| since.elapsed() >= timeout.min(FINAL_TRANSCRIPT_STALL))
                     {
-                        recover_or_complete(
+                        retry_or_complete(
                             &mut session,
                             &mut queue,
                             GeminiError::Network("Live finalization timed out".into()),
+                            true,
                         );
                     } else if queue.is_empty() && open.opened_at.elapsed() >= SESSION_REFRESH_AFTER {
                         session = None;
@@ -287,9 +331,12 @@ fn handle_command(
                 }
             }
             _ => {
-                let _ = result.send(Err(GeminiError::Network(
-                    "live transcription was not recording".into(),
-                )));
+                let _ = result.send(LiveOutcome {
+                    result: Err(GeminiError::Network(
+                        "live transcription was not recording".into(),
+                    )),
+                    report: LiveReport::default(),
+                });
             }
         },
         LiveCommand::Cancel => {
@@ -325,12 +372,25 @@ async fn pump_front(
         .unwrap_or(true);
     if needs_connection {
         *session = None;
+        let attempt_started = Instant::now();
         match connect_live(websocket_url, &front.config, timeout).await {
             Ok(open) => *session = Some(open),
             Err(error) => {
+                if let Some(front) = queue.front_mut() {
+                    if front.retry_count == 0 {
+                        front.report.connection = Some((attempt_started, Instant::now()));
+                    }
+                }
                 complete_front(queue, Err(error));
                 return;
             }
+        }
+    }
+    if let (Some(front), Some(open)) = (queue.front_mut(), session.as_ref()) {
+        // The first connection the utterance goes out on; a retry's
+        // reconnect is counted in the retry's own time instead.
+        if front.retry_count == 0 && front.report.connection.is_none() {
+            front.report.connection = Some((open.connect_started, open.opened_at));
         }
     }
 
@@ -379,6 +439,7 @@ async fn connect_live(
     config: &LiveConfig,
     timeout: Duration,
 ) -> Result<LiveSession, GeminiError> {
+    let connect_started = Instant::now();
     let mut request = websocket_url
         .into_client_request()
         .map_err(|_| GeminiError::Network("invalid Live endpoint".into()))?;
@@ -425,6 +486,7 @@ async fn connect_live(
     Ok(LiveSession {
         socket,
         config: config.clone(),
+        connect_started,
         opened_at: Instant::now(),
     })
 }
@@ -512,12 +574,32 @@ fn recover_or_complete(
     queue: &mut VecDeque<Utterance>,
     error: GeminiError,
 ) {
+    retry_or_complete(session, queue, error, false);
+}
+
+/// `stalled`: the retry is because Google went silent after the end of
+/// speech, rather than because the connection broke.
+fn retry_or_complete(
+    session: &mut Option<LiveSession>,
+    queue: &mut VecDeque<Utterance>,
+    error: GeminiError,
+    stalled: bool,
+) {
     *session = None;
     let Some(front) = queue.front_mut() else {
         return;
     };
     if front.retry_count == 0 && !matches!(error, GeminiError::Unauthorized) {
         front.retry_count += 1;
+        front.report.retry = Some(LiveRetry {
+            stalled,
+            silence: front
+                .final_wait_since
+                .map(|since| since.elapsed())
+                .unwrap_or_default(),
+            took: None,
+            started: Instant::now(),
+        });
         front.sent_samples = 0;
         front.start_sent = false;
         front.end_sent = false;
@@ -534,13 +616,20 @@ fn complete_front(queue: &mut VecDeque<Utterance>, result: Result<String, Gemini
         return;
     };
     front.stream_tx = None;
+    if let Some(retry) = front.report.retry.as_mut() {
+        retry.took = Some(retry.started.elapsed());
+    }
+    let outcome = LiveOutcome {
+        result,
+        report: front.report.clone(),
+    };
     if front.cancelled {
         queue.pop_front();
     } else if let Some(sender) = front.result.take() {
-        let _ = sender.send(result);
+        let _ = sender.send(outcome);
         queue.pop_front();
     } else {
         front.end_requested = true;
-        front.terminal_result = Some(result);
+        front.terminal_result = Some(outcome);
     }
 }

@@ -332,6 +332,13 @@ mod tests {
     }
 }
 
+/// Recent dictations for the Settings panel, newest first. Includes the
+/// pasted text, which lives in memory only.
+#[tauri::command]
+pub fn get_dictation_history(state: State<AppState>) -> Vec<crate::timings::DictationTiming> {
+    state.dictations.lock().unwrap().snapshot()
+}
+
 /// A frame callback confirms frontend responsiveness, not on-screen visibility.
 #[tauri::command]
 pub fn overlay_visible(app: tauri::AppHandle) {

@@ -18,6 +18,7 @@ mod pipeline;
 mod position;
 mod prompts;
 mod state;
+mod timings;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -56,6 +57,7 @@ pub fn run() {
             commands::finish_first_run,
             commands::microphone_status,
             commands::overlay_visible,
+            commands::get_dictation_history,
         ])
         .setup(|app| {
             applog::log("app-start");

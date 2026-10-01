@@ -193,6 +193,8 @@ async function load() {
   const postroll = cfg.postroll_ms ?? 250;
   el("postroll").value = postroll;
   el("postroll-val").textContent = `${postroll} ms`;
+
+  await refreshDictations();
 }
 
 function setKeyFeedback(text, kind) {
@@ -305,6 +307,156 @@ el("postroll").onchange = async () => {
   el("status-text").textContent = "Post-roll buffer updated";
 };
 
+// --- recent dictations ---
+// Rows above this total are highlighted (approved design).
+const SLOW_TOTAL_MS = 1500;
+const OUTCOMES = {
+  pasted: "Pasted",
+  error: "Error",
+  nothing_heard: "Nothing heard",
+  empty_result: "Empty result",
+  paste_failed: "Paste failed",
+};
+const PROVIDER_NAMES = { gemini: "Google Gemini", groq: "Groq Whisper" };
+const MODE_NAMES = { raw: "Raw", casual: "Casual", ai: "AI formatting" };
+let dictations = [];
+// null = follow the newest dictation as new ones arrive.
+let selectedDictationId = null;
+
+const secs = (ms) => `${(ms / 1000).toFixed(2)} s`;
+const clock = (unixMs) => new Date(unixMs).toLocaleTimeString([], {
+  hour: "2-digit", minute: "2-digit", second: "2-digit",
+});
+const isSlow = (d) => d.steps.total_ms > SLOW_TOTAL_MS;
+
+function node(tag, className, text) {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function stepRow(box, label, ms, scaleMs, barClass, aside) {
+  const name = node("div", "step-label", label);
+  if (aside) {
+    name.appendChild(document.createTextNode(" "));
+    name.appendChild(node("span", "aside", aside));
+  }
+  const bar = node("div", `bar ${barClass || ""}`);
+  const fill = node("div", "fill");
+  const share = ms == null || scaleMs <= 0 ? 0 : Math.min(1, ms / scaleMs);
+  fill.style.width = `${(share * 100).toFixed(1)}%`;
+  bar.appendChild(fill);
+  const val = node("div", ms == null ? "step-val none" : "step-val", ms == null ? "—" : secs(ms));
+  if (barClass && barClass.includes("total")) box.appendChild(node("div", "step-rule"));
+  box.append(name, bar, val);
+}
+
+function stepNote(box, text, warn) {
+  box.appendChild(node("div", warn ? "step-note warn" : "step-note", text));
+}
+
+function geminiNotes(box, gemini) {
+  stepNote(box, gemini.connect_ms == null
+    ? "Connection: already open"
+    : `Connection: opened at release: ${secs(gemini.connect_ms)}`, gemini.connect_ms != null);
+  const retry = gemini.retry;
+  if (!retry) {
+    stepNote(box, "Retry: none");
+    return;
+  }
+  const took = retry.retry_ms == null ? "" : ` · the retry took ${secs(retry.retry_ms)}`;
+  stepNote(box, retry.reason === "stalled"
+    ? `Retry: Google went quiet — retried after ${secs(retry.silence_ms)}${took}`
+    : `Retry: connection dropped — retried${took}`, true);
+}
+
+function renderDictationDetail(d, isNewest) {
+  el("dict-title").textContent = isNewest ? "Last dictation" : "Earlier dictation";
+
+  const meta = el("dict-meta");
+  meta.replaceChildren();
+  const bad = d.outcome !== "pasted";
+  const outcome = node("span", bad ? "outcome bad" : "outcome", OUTCOMES[d.outcome] || d.outcome);
+  meta.appendChild(document.createTextNode(`${clock(d.at_unix_ms)} · `));
+  meta.appendChild(outcome);
+  if (d.error) meta.appendChild(document.createTextNode(` (${d.error})`));
+  const parts = [PROVIDER_NAMES[d.provider] || d.provider, MODE_NAMES[d.mode] || d.mode];
+  if (d.words) parts.push(`${d.words} word${d.words === 1 ? "" : "s"}`);
+  meta.appendChild(document.createTextNode(` · ${parts.join(" · ")}`));
+
+  const text = el("dict-text");
+  text.textContent = d.text;
+  text.hidden = !d.text;
+  text.classList.remove("expanded");
+
+  const box = el("dict-steps");
+  box.replaceChildren();
+  const s = d.steps;
+  const scale = s.total_ms;
+  stepRow(box, "Speaking", d.speak_ms, scale, "speaking", "not in total");
+  stepRow(box, "Post-roll", s.postroll_ms, scale);
+  stepRow(box, "Transcription", s.transcribe_ms, scale);
+  if (d.gemini) geminiNotes(box, d.gemini);
+  stepRow(box, "Formatting", s.format_ms, scale);
+  stepRow(box, "Paste", s.paste_ms, scale);
+  stepRow(box, "Total", s.total_ms, scale, isSlow(d) ? "total slow" : "total");
+}
+
+function renderDictationList() {
+  const list = el("dict-list");
+  list.replaceChildren();
+  const header = node("div", "dict-row header");
+  header.append(
+    node("div", "", "Time"),
+    node("div", "num", "Speaking"),
+    node("div", "num", "Total"),
+    node("div", "", "Outcome"),
+    node("div", "", ""),
+  );
+  list.appendChild(header);
+  for (const d of dictations) {
+    const row = node("div", "dict-row");
+    row.classList.toggle("slow", isSlow(d));
+    row.classList.toggle("selected", d.id === shownDictation().id);
+    row.append(
+      node("div", "", clock(d.at_unix_ms)),
+      node("div", "num", secs(d.speak_ms)),
+      node("div", "num total", secs(d.steps.total_ms)),
+      node("div", "", OUTCOMES[d.outcome] || d.outcome),
+      node("div", "retry", d.gemini && d.gemini.retry ? "retried" : ""),
+    );
+    row.onclick = () => {
+      selectedDictationId = d.id === dictations[0].id ? null : d.id;
+      renderDictations();
+    };
+    list.appendChild(row);
+  }
+}
+
+function shownDictation() {
+  return dictations.find((d) => d.id === selectedDictationId) || dictations[0];
+}
+
+function renderDictations() {
+  const empty = dictations.length === 0;
+  el("dict-empty").hidden = !empty;
+  el("dict-card").hidden = empty;
+  el("dict-list").hidden = empty;
+  if (empty) return;
+  const shown = shownDictation();
+  if (shown.id !== selectedDictationId) selectedDictationId = null;
+  renderDictationDetail(shown, shown.id === dictations[0].id);
+  renderDictationList();
+}
+
+async function refreshDictations() {
+  dictations = await invoke("get_dictation_history");
+  renderDictations();
+}
+
+el("dict-text").onclick = () => el("dict-text").classList.toggle("expanded");
+
 // The window is hidden rather than destroyed when closed, so the webview is
 // only ever loaded once. Re-read on every open.
 listen("settings-shown", async ({ payload }) => {
@@ -323,5 +475,8 @@ listen("settings-shown", async ({ payload }) => {
 
 // The engine can change microphone underneath an already-open window.
 listen("mic-changed", () => refreshMic());
+
+// A dictation finished: refresh the panel while the window is open.
+listen("dictation-recorded", () => refreshDictations());
 
 load();
