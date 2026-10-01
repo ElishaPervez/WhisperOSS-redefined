@@ -1037,3 +1037,130 @@ fn live_report_says_retried_with_silence_when_first_session_stalls() {
     assert!(took < Duration::from_secs(2), "retry took {took:?}");
     server.join().unwrap();
 }
+
+/// Mock Live server for the cancel tests. Audio is told apart by its first
+/// sample: utterance A speaks 700, B speaks 300. Turns carrying A's audio
+/// are never answered (like Google with a speech-free clip); when B's turn
+/// ends on a connection that also carried A's audio, the server first sends a
+/// late answer for A ("ghost from A"), then B's own answer ("B words").
+/// Returns (number of times A's audio was transmitted as a turn, a signal
+/// fired when A's first audio frame arrives).
+fn spawn_cancel_mock_server(
+    listener: TcpListener,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let a_turns = std::sync::Arc::new(AtomicUsize::new(0));
+    let (a_heard_tx, a_heard_rx) = std::sync::mpsc::channel();
+    let counter = a_turns.clone();
+    thread::spawn(move || loop {
+        let Ok((tcp, _)) = listener.accept() else { return };
+        let counter = counter.clone();
+        let a_heard_tx = a_heard_tx.clone();
+        thread::spawn(move || {
+            let Ok(mut websocket) = tokio_tungstenite::tungstenite::accept(tcp) else { return };
+            if websocket.read().is_err() {
+                return;
+            }
+            let _ = websocket.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"setupComplete":{}}"#.into(),
+            ));
+            let mut turn_kind: Option<i16> = None;
+            let mut a_on_connection = false;
+            let mut b_in_turn = false;
+            loop {
+                let Ok(message) = websocket.read() else { return };
+                let Ok(text) = message.into_text() else { continue };
+                let value: serde_json::Value =
+                    serde_json::from_str(text.as_str()).unwrap_or_default();
+                if value["realtimeInput"]["activityStart"].is_object() {
+                    turn_kind = None;
+                }
+                if let Some(data) = value["realtimeInput"]["audio"]["data"].as_str() {
+                    let bytes = base64::engine::general_purpose::URL_SAFE
+                        .decode(data)
+                        .unwrap();
+                    let first = i16::from_le_bytes([bytes[0], bytes[1]]);
+                    if turn_kind.is_none() && (first == 700 || first == 300) {
+                        turn_kind = Some(first);
+                        if first == 700 {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let _ = a_heard_tx.send(());
+                        }
+                    }
+                    if first == 700 {
+                        a_on_connection = true;
+                    }
+                    if first == 300 {
+                        b_in_turn = true;
+                    }
+                }
+                if value["realtimeInput"]["activityEnd"].is_object() && b_in_turn {
+                    b_in_turn = false;
+                    if a_on_connection {
+                        let _ = websocket.send(tokio_tungstenite::tungstenite::Message::Text(
+                            serde_json::json!({
+                                "serverContent": {
+                                    "inputTranscription": { "text": "ghost from A" },
+                                    "turnComplete": true
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ));
+                    }
+                    let _ = websocket.send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::json!({
+                            "serverContent": {
+                                "inputTranscription": { "text": "B words" },
+                                "turnComplete": true
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
+            }
+        });
+    });
+    (a_turns, a_heard_rx)
+}
+
+#[test]
+fn cancelled_silent_utterance_does_not_delay_the_next_one() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (a_turns, a_heard) = spawn_cancel_mock_server(listener);
+
+    let live = GeminiLive::spawn(format!("ws://{address}/"), Duration::from_secs(15));
+
+    // A: a silent tap. Its audio reaches Google, then the pipeline cancels it.
+    let sink_a = live.begin(test_config(), None).unwrap();
+    sink_a.push(vec![700; 1_600], 16_000);
+    a_heard
+        .recv_timeout(Duration::from_secs(2))
+        .expect("A's audio reached the server before the cancel");
+    live.cancel();
+
+    // B: the real dictation, started right after.
+    std::thread::sleep(Duration::from_millis(100));
+    let sink_b = live.begin(test_config(), None).unwrap();
+    sink_b.push(vec![300; 1_600], 16_000);
+    let outcome = live
+        .finish()
+        .unwrap()
+        .recv_timeout(Duration::from_millis(1_500))
+        .expect("B's result must not wait behind the cancelled utterance");
+
+    let text = outcome.result.unwrap();
+    assert_eq!(text, "B words");
+    assert!(!text.contains("ghost"), "B got A's late answer: {text}");
+    assert_eq!(
+        a_turns.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the cancelled utterance was resent"
+    );
+}

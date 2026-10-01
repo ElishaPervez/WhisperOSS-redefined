@@ -147,7 +147,6 @@ struct Utterance {
     end_sent: bool,
     final_wait_since: Option<Instant>,
     completion_seen_at: Option<Instant>,
-    cancelled: bool,
     retry_count: usize,
     transcript: TranscriptBuffer,
     stream_tx: Option<std_mpsc::Sender<String>>,
@@ -168,7 +167,6 @@ impl Utterance {
             end_sent: false,
             final_wait_since: None,
             completion_seen_at: None,
-            cancelled: false,
             retry_count: 0,
             transcript: TranscriptBuffer::default(),
             stream_tx,
@@ -340,16 +338,17 @@ fn handle_command(
             }
         },
         LiveCommand::Cancel => {
-            if queue.len() > 1
-                || queue
-                    .back()
-                    .is_some_and(|utterance| utterance.terminal_result.is_some())
-            {
-                queue.pop_back();
-            } else if let Some(utterance) = queue.back_mut() {
-                utterance.cancelled = true;
-                utterance.end_requested = true;
+            // Only the front utterance is ever sent, so one further back can
+            // simply be dropped. A cancelled front is dropped at once too: it
+            // must never be retried or make the next utterance wait for an
+            // answer Google may never send (it is silent for a speech-free
+            // turn). If any of it already went out, the session goes with it,
+            // so a late reply about it cannot be read as the next one's text;
+            // the pre-warm reconnects.
+            if queue.len() == 1 && queue.front().is_some_and(|front| front.start_sent) {
+                *session = None;
             }
+            queue.pop_back();
         }
     }
 }
@@ -623,9 +622,7 @@ fn complete_front(queue: &mut VecDeque<Utterance>, result: Result<String, Gemini
         result,
         report: front.report.clone(),
     };
-    if front.cancelled {
-        queue.pop_front();
-    } else if let Some(sender) = front.result.take() {
+    if let Some(sender) = front.result.take() {
         let _ = sender.send(outcome);
         queue.pop_front();
     } else {
