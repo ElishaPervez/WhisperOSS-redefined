@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
@@ -24,12 +25,19 @@ const FINAL_TRANSCRIPT_GRACE: Duration = Duration::from_millis(250);
 const FINAL_TRANSCRIPT_STALL: Duration = Duration::from_secs(3);
 const PREWARM_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
+static NEXT_UTTERANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Names one utterance, so its audio, finish and cancel reach it even after
+/// a newer utterance has been started behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtteranceId(u64);
+
 enum LiveCommand {
     Warm(Option<LiveConfig>),
-    Start(LiveConfig, Option<std_mpsc::Sender<String>>),
-    Audio(Vec<i16>, u32),
-    Finish(std_mpsc::Sender<LiveOutcome>),
-    Cancel,
+    Start(UtteranceId, LiveConfig, Option<std_mpsc::Sender<String>>),
+    Audio(UtteranceId, Vec<i16>, u32),
+    Finish(UtteranceId, std_mpsc::Sender<LiveOutcome>),
+    Cancel(UtteranceId),
 }
 
 /// What the waiter gets when an utterance finishes: the transcript (or
@@ -75,11 +83,19 @@ impl LiveReport {
 #[derive(Clone)]
 pub struct GeminiAudioSink {
     tx: mpsc::Sender<LiveCommand>,
+    id: UtteranceId,
 }
 
 impl GeminiAudioSink {
     pub fn push(&self, samples: Vec<i16>, source_rate: u32) {
-        let _ = self.tx.try_send(LiveCommand::Audio(samples, source_rate));
+        let _ = self
+            .tx
+            .try_send(LiveCommand::Audio(self.id, samples, source_rate));
+    }
+
+    /// The utterance this sink feeds, for `finish` and `cancel`.
+    pub fn id(&self) -> UtteranceId {
+        self.id
     }
 }
 
@@ -116,28 +132,34 @@ impl GeminiLive {
         config: LiveConfig,
         stream_tx: Option<std_mpsc::Sender<String>>,
     ) -> Result<GeminiAudioSink, GeminiError> {
+        let id = UtteranceId(NEXT_UTTERANCE.fetch_add(1, Ordering::Relaxed));
         self.tx
-            .blocking_send(LiveCommand::Start(config, stream_tx))
+            .blocking_send(LiveCommand::Start(id, config, stream_tx))
             .map_err(|_| GeminiError::Network("live transcription worker stopped".into()))?;
         Ok(GeminiAudioSink {
             tx: self.tx.clone(),
+            id,
         })
     }
 
-    pub fn finish(&self) -> Result<std_mpsc::Receiver<LiveOutcome>, GeminiError> {
+    pub fn finish(
+        &self,
+        id: UtteranceId,
+    ) -> Result<std_mpsc::Receiver<LiveOutcome>, GeminiError> {
         let (result_tx, result_rx) = std_mpsc::channel();
         self.tx
-            .blocking_send(LiveCommand::Finish(result_tx))
+            .blocking_send(LiveCommand::Finish(id, result_tx))
             .map_err(|_| GeminiError::Network("live transcription worker stopped".into()))?;
         Ok(result_rx)
     }
 
-    pub fn cancel(&self) {
-        let _ = self.tx.blocking_send(LiveCommand::Cancel);
+    pub fn cancel(&self, id: UtteranceId) {
+        let _ = self.tx.blocking_send(LiveCommand::Cancel(id));
     }
 }
 
 struct Utterance {
+    id: UtteranceId,
     config: LiveConfig,
     resampler: crate::dsp::StreamingResampler,
     pcm: Vec<i16>,
@@ -156,8 +178,13 @@ struct Utterance {
 }
 
 impl Utterance {
-    fn new(config: LiveConfig, stream_tx: Option<std_mpsc::Sender<String>>) -> Self {
+    fn new(
+        id: UtteranceId,
+        config: LiveConfig,
+        stream_tx: Option<std_mpsc::Sender<String>>,
+    ) -> Self {
         Self {
+            id,
             config,
             resampler: crate::dsp::StreamingResampler::new(),
             pcm: Vec::new(),
@@ -304,21 +331,26 @@ fn handle_command(
                 }
             }
         }
-        LiveCommand::Start(config, stream_tx) => queue.push_back(Utterance::new(config, stream_tx)),
-        LiveCommand::Audio(samples, rate) => {
-            if let Some(utterance) = queue.back_mut().filter(|item| !item.end_requested) {
+        LiveCommand::Start(id, config, stream_tx) => {
+            queue.push_back(Utterance::new(id, config, stream_tx))
+        }
+        LiveCommand::Audio(id, samples, rate) => {
+            if let Some(utterance) = queue
+                .iter_mut()
+                .find(|item| item.id == id && !item.end_requested)
+            {
                 utterance
                     .pcm
                     .extend(utterance.resampler.push(&samples, rate));
             }
         }
-        LiveCommand::Finish(result) => match queue.back_mut() {
-            Some(utterance) if utterance.terminal_result.is_some() => {
-                let terminal = utterance.terminal_result.take().unwrap();
-                let _ = result.send(terminal);
-                queue.pop_back();
+        LiveCommand::Finish(id, result) => match queue.iter().position(|item| item.id == id) {
+            Some(index) if queue[index].terminal_result.is_some() => {
+                let terminal = queue.remove(index).and_then(|item| item.terminal_result);
+                let _ = result.send(terminal.expect("checked above"));
             }
-            Some(utterance) if !utterance.end_requested => {
+            Some(index) if !queue[index].end_requested => {
+                let utterance = &mut queue[index];
                 utterance.end_requested = true;
                 utterance.result = Some(result);
                 // Append synthetic trailing silence (200 ms at 16 kHz = 3200 samples)
@@ -337,18 +369,20 @@ fn handle_command(
                 });
             }
         },
-        LiveCommand::Cancel => {
+        LiveCommand::Cancel(id) => {
             // Only the front utterance is ever sent, so one further back can
             // simply be dropped. A cancelled front is dropped at once too: it
             // must never be retried or make the next utterance wait for an
             // answer Google may never send (it is silent for a speech-free
             // turn). If any of it already went out, the session goes with it,
             // so a late reply about it cannot be read as the next one's text;
-            // the pre-warm reconnects.
-            if queue.len() == 1 && queue.front().is_some_and(|front| front.start_sent) {
-                *session = None;
+            // the pre-warm (or the next utterance) reconnects.
+            if let Some(index) = queue.iter().position(|item| item.id == id) {
+                if index == 0 && queue[0].start_sent {
+                    *session = None;
+                }
+                queue.remove(index);
             }
-            queue.pop_back();
         }
     }
 }

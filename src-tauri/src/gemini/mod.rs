@@ -17,6 +17,7 @@ mod tests;
 pub use client::GeminiClient;
 pub use live::GeminiLive;
 pub use live::LiveReport;
+pub use live::UtteranceId;
 #[allow(unused_imports)]
 pub use live::GeminiAudioSink;
 pub use protocol::{PROD_BASE_URL, PROD_WS_URL};

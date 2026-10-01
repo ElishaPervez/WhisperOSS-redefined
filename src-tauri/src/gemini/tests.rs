@@ -216,7 +216,7 @@ fn live_manager_streams_two_utterances_over_one_connection() {
         let sink = live.begin(config.clone(), None).unwrap();
         sink.push(vec![700; 1_600], 16_000);
         let result = live
-            .finish()
+            .finish(sink.id())
             .unwrap()
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -298,7 +298,7 @@ fn live_manager_streams_interim_chunks() {
     let second = stream_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(second, "hello world");
     let result = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
@@ -346,7 +346,7 @@ fn live_manager_reports_when_final_transcript_never_arrives() {
         .unwrap();
     sink.push(vec![700; 1_600], 16_000);
     let result = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_millis(500))
         .unwrap()
@@ -414,7 +414,7 @@ fn live_manager_retries_quickly_when_server_stalls_after_speech() {
         .unwrap();
     sink.push(vec![700; 1_600], 16_000);
     let result = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(5))
         .expect("retry should start well before the 15 s request timeout")
@@ -451,7 +451,7 @@ fn setup_failure_is_preserved_until_recording_finishes() {
     sink.push(vec![700; 1_600], 16_000);
     std::thread::sleep(Duration::from_millis(250));
     let result = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(1))
         .unwrap()
@@ -547,7 +547,7 @@ fn live_manager_handles_speech_pauses_without_splitting_session() {
     sink.push(vec![700; 1_600], 16_000);
     // Release key (finish)
     let result = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_millis(800))
         .unwrap()
@@ -651,7 +651,7 @@ fn live_manager_sends_activity_start_and_end_wrapping_speech() {
 
     sink.push(vec![700; 1_600], 16_000);
     let result = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
@@ -695,7 +695,7 @@ fn live_service_transcribes_pcm_fixture() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let transcript = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(30))
         .unwrap()
@@ -774,7 +774,7 @@ fn live_manager_prewarms_connection_before_recording() {
     let sink = live.begin(config, None).unwrap();
     sink.push(vec![700; 1_600], 16_000);
     let result = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
@@ -871,7 +871,7 @@ fn live_manager_prewarm_reconnects_when_config_changes() {
     let sink = live.begin(config2, None).unwrap();
     sink.push(vec![700; 1_600], 16_000);
     let result = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap()
@@ -945,7 +945,7 @@ fn live_report_says_reused_for_prewarmed_connection() {
     sink.push(vec![700; 1_600], 16_000);
     let released = std::time::Instant::now();
     let outcome = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap();
@@ -972,7 +972,7 @@ fn live_report_says_opened_when_connection_finishes_after_release() {
     let released = std::time::Instant::now();
     sink.push(vec![700; 1_600], 16_000);
     let outcome = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(2))
         .unwrap();
@@ -1020,7 +1020,7 @@ fn live_report_says_retried_with_silence_when_first_session_stalls() {
     let sink = live.begin(test_config(), None).unwrap();
     sink.push(vec![700; 1_600], 16_000);
     let outcome = live
-        .finish()
+        .finish(sink.id())
         .unwrap()
         .recv_timeout(Duration::from_secs(6))
         .unwrap();
@@ -1038,15 +1038,18 @@ fn live_report_says_retried_with_silence_when_first_session_stalls() {
     server.join().unwrap();
 }
 
-/// Mock Live server for the cancel tests. Audio is told apart by its first
-/// sample: utterance A speaks 700, B speaks 300. Turns carrying A's audio
-/// are never answered (like Google with a speech-free clip); when B's turn
-/// ends on a connection that also carried A's audio, the server first sends a
-/// late answer for A ("ghost from A"), then B's own answer ("B words").
+/// Mock Live server for two-utterance tests. Audio is told apart by its
+/// first sample: utterance A speaks 700, B speaks 300. With `answer_a` false,
+/// turns carrying A's audio are never answered (like Google with a
+/// speech-free clip), and when B's turn ends on a connection that also
+/// carried unanswered A audio, the server first sends a late answer for A
+/// ("ghost from A"), then B's own answer ("B words"). With `answer_a` true,
+/// A's turn is answered "A words".
 /// Returns (number of times A's audio was transmitted as a turn, a signal
 /// fired when A's first audio frame arrives).
-fn spawn_cancel_mock_server(
+fn spawn_ab_mock_server(
     listener: TcpListener,
+    answer_a: bool,
 ) -> (
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
     std::sync::mpsc::Receiver<()>,
@@ -1069,7 +1072,7 @@ fn spawn_cancel_mock_server(
                 r#"{"setupComplete":{}}"#.into(),
             ));
             let mut turn_kind: Option<i16> = None;
-            let mut a_on_connection = false;
+            let mut a_unanswered = false;
             let mut b_in_turn = false;
             loop {
                 let Ok(message) = websocket.read() else { return };
@@ -1092,15 +1095,31 @@ fn spawn_cancel_mock_server(
                         }
                     }
                     if first == 700 {
-                        a_on_connection = true;
+                        a_unanswered = true;
                     }
                     if first == 300 {
                         b_in_turn = true;
                     }
                 }
+                if value["realtimeInput"]["activityEnd"].is_object()
+                    && answer_a
+                    && turn_kind == Some(700)
+                {
+                    a_unanswered = false;
+                    let _ = websocket.send(tokio_tungstenite::tungstenite::Message::Text(
+                        serde_json::json!({
+                            "serverContent": {
+                                "inputTranscription": { "text": "A words" },
+                                "turnComplete": true
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                }
                 if value["realtimeInput"]["activityEnd"].is_object() && b_in_turn {
                     b_in_turn = false;
-                    if a_on_connection {
+                    if a_unanswered {
                         let _ = websocket.send(tokio_tungstenite::tungstenite::Message::Text(
                             serde_json::json!({
                                 "serverContent": {
@@ -1133,7 +1152,7 @@ fn spawn_cancel_mock_server(
 fn cancelled_silent_utterance_does_not_delay_the_next_one() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let (a_turns, a_heard) = spawn_cancel_mock_server(listener);
+    let (a_turns, a_heard) = spawn_ab_mock_server(listener, false);
 
     let live = GeminiLive::spawn(format!("ws://{address}/"), Duration::from_secs(15));
 
@@ -1143,14 +1162,14 @@ fn cancelled_silent_utterance_does_not_delay_the_next_one() {
     a_heard
         .recv_timeout(Duration::from_secs(2))
         .expect("A's audio reached the server before the cancel");
-    live.cancel();
+    live.cancel(sink_a.id());
 
     // B: the real dictation, started right after.
     std::thread::sleep(Duration::from_millis(100));
     let sink_b = live.begin(test_config(), None).unwrap();
     sink_b.push(vec![300; 1_600], 16_000);
     let outcome = live
-        .finish()
+        .finish(sink_b.id())
         .unwrap()
         .recv_timeout(Duration::from_millis(1_500))
         .expect("B's result must not wait behind the cancelled utterance");
@@ -1163,4 +1182,67 @@ fn cancelled_silent_utterance_does_not_delay_the_next_one() {
         1,
         "the cancelled utterance was resent"
     );
+}
+
+#[test]
+fn abandoned_utterance_does_not_block_the_one_behind_it() {
+    // The pipeline's stale-after-postroll case: A's key was released, but a
+    // new press started B before A's post-roll ended, so A's worker gives up
+    // on A (cancelling it) after B is already queued behind it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (a_turns, a_heard) = spawn_ab_mock_server(listener, false);
+    let live = GeminiLive::spawn(format!("ws://{address}/"), Duration::from_secs(15));
+
+    let sink_a = live.begin(test_config(), None).unwrap();
+    sink_a.push(vec![700; 1_600], 16_000);
+    a_heard
+        .recv_timeout(Duration::from_secs(2))
+        .expect("A's audio reached the server");
+    let sink_b = live.begin(test_config(), None).unwrap();
+    live.cancel(sink_a.id());
+    sink_b.push(vec![300; 1_600], 16_000);
+    let outcome = live
+        .finish(sink_b.id())
+        .unwrap()
+        .recv_timeout(Duration::from_millis(1_500))
+        .expect("B's result must not wait behind the abandoned utterance");
+
+    let text = outcome.result.unwrap();
+    assert_eq!(text, "B words");
+    assert_eq!(
+        a_turns.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the abandoned utterance was resent"
+    );
+}
+
+#[test]
+fn finish_and_audio_reach_their_own_utterance_after_a_newer_start() {
+    // A's worker can send its last audio and its finish after a new press
+    // has already started B. They must go to A, not to the newest utterance.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (_a_turns, _a_heard) = spawn_ab_mock_server(listener, true);
+    let live = GeminiLive::spawn(format!("ws://{address}/"), Duration::from_secs(15));
+
+    let sink_a = live.begin(test_config(), None).unwrap();
+    let sink_b = live.begin(test_config(), None).unwrap();
+    sink_a.push(vec![700; 1_600], 16_000);
+    let a_result = live.finish(sink_a.id()).unwrap();
+    sink_b.push(vec![300; 1_600], 16_000);
+    let b_result = live.finish(sink_b.id()).unwrap();
+
+    let a_text = a_result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("A got its own result")
+        .result
+        .unwrap();
+    let b_text = b_result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("B got its own result")
+        .result
+        .unwrap();
+    assert_eq!(a_text, "A words");
+    assert_eq!(b_text, "B words");
 }

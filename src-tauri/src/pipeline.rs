@@ -52,6 +52,8 @@ struct ActiveCapture {
     formatting: Formatting,
     vocabulary: Vec<String>,
     groq_model: String,
+    /// The Live utterance this capture streams into (Gemini only).
+    live: Option<gemini::UtteranceId>,
 }
 
 struct Ui {
@@ -191,11 +193,12 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                         std::thread::spawn(move || ui.show_error(my_gen, "No mic detected"));
                         continue;
                     }
-                    let capture = ActiveCapture {
+                    let mut capture = ActiveCapture {
                         provider,
                         formatting,
                         vocabulary: vocabulary.clone(),
                         groq_model,
+                        live: None,
                     };
                     match capture_route(provider, key, gemini_model, vocabulary, formatting) {
                         CaptureRoute::Buffered => audio.start_recording(),
@@ -208,6 +211,7 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                             };
                             match gemini_live.begin(config, stream_tx) {
                                 Ok(sink) => {
+                                    capture.live = Some(sink.id());
                                     audio.start_streaming_recording(Arc::new(sink));
                                     if let Some(stream_rx) = stream_rx {
                                         let ui_stream = Ui {
@@ -249,10 +253,8 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                 }
                 hotkey_logic::Action::Cancel => {
                     let _ = audio.stop_recording();
-                    if active_capture.take().is_some_and(|capture| {
-                        capture.provider == config::TranscriptionProvider::Gemini
-                    }) {
-                        gemini_live.cancel();
+                    if let Some(id) = active_capture.take().and_then(|capture| capture.live) {
+                        gemini_live.cancel(id);
                     }
                     let my_gen = generation.load(Ordering::SeqCst);
                     let ui = Ui {
@@ -318,6 +320,12 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                         }
                         timeline.postroll_done(Instant::now());
                         if !ui.current(my_gen) {
+                            // A new press took over during the post-roll, so this
+                            // dictation is dropped. Release its Live utterance, or
+                            // it would sit unfinished ahead of the new one forever.
+                            if let Some(id) = capture.live {
+                                gemini_live.cancel(id);
+                            }
                             applog::log("recording-finish-stale-after-postroll");
                             return;
                         }
@@ -328,8 +336,8 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                         ));
 
                         if dsp::is_effectively_silent(&samples) {
-                            if capture.provider == config::TranscriptionProvider::Gemini {
-                                gemini_live.cancel();
+                            if let Some(id) = capture.live {
+                                gemini_live.cancel(id);
                             }
                             let wanted = state.config.lock().unwrap().input_device.clone();
                             let fallback = on_fallback_device(&wanted, &audio.active_device());
@@ -361,8 +369,7 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                             (capture.provider == config::TranscriptionProvider::Groq).then(|| {
                                 dsp::encode_wav_mono16(&dsp::resample_to_16k(&samples, rate), 16_000)
                             });
-                        let live_result = (capture.provider == config::TranscriptionProvider::Gemini)
-                            .then(|| gemini_live.finish());
+                        let live_result = capture.live.map(|id| gemini_live.finish(id));
 
                         enum ProviderFailure {
                             Groq(groq::GroqError),
