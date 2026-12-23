@@ -65,6 +65,7 @@
     display: flex; align-items: center; justify-content: space-between;
     gap: 24px;
   }
+  .row[hidden] { display: none; }
   .row + .row { border-top: 1px solid color-mix(in srgb, var(--text) 14%, transparent); }
   .row .label { font-family: var(--font-heading); font-weight: 700; font-size: 15px; }
   .row .desc { font-size: 12px; color: var(--muted); margin-top: 3px; }
@@ -229,8 +230,19 @@
         <div class="desc">Only the selected provider receives your recording</div>
       </div>
       <div class="seg" id="provider">
-        <button data-provider="gemini">Google Gemini 3.5 Transcribe</button>
+        <button data-provider="gemini">Google Gemini Transcribe</button>
         <button data-provider="groq">Groq Whisper</button>
+      </div>
+    </div>
+
+    <div class="row" id="gemini-mode-row" hidden>
+      <div>
+        <div class="label">Gemini mode</div>
+        <div class="desc" id="gemini-mode-desc"></div>
+      </div>
+      <div class="seg" id="gemini-mode">
+        <button data-model="gemini-transcribe-live-1">Live</button>
+        <button data-model="gemini-transcribe-1">After release</button>
       </div>
     </div>
 
@@ -259,7 +271,7 @@
     <div class="row">
       <div>
         <div class="label">Live transcription preview</div>
-        <div class="desc">Shows transcribed text in the pill as you speak (Google)</div>
+        <div class="desc">Shows transcribed text in the pill as you speak (Gemini Live mode only)</div>
       </div>
       <div class="toggle" id="live-transcript" role="switch"><div class="knob"></div></div>
     </div>

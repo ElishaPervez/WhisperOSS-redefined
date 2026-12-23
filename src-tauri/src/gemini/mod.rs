@@ -1,7 +1,7 @@
 //! Gemini Live transcription & REST client modules.
 //!
 //! Submodules:
-//! - `client`: REST client for key validation and model inspection.
+//! - `client`: REST client for key validation and whole-recording transcription.
 //! - `protocol`: Wire formats, message serialization, and WebSocket decoding.
 //! - `transcript_buffer`: State machine tracking interim vs finalized text tokens.
 //! - `live`: Streaming WebSocket actor, connection lifecycle, pre-warming, and queueing.
@@ -24,6 +24,13 @@ pub use protocol::{PROD_BASE_URL, PROD_WS_URL};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use transcript_buffer::{ServerSignal, TranscriptBuffer};
+
+/// Live models stream over the WebSocket; every other model gets the whole
+/// recording in one request after release. Google names them `...-live...`.
+/// Settings (settings.js) uses the same rule to show the selected mode.
+pub fn is_live_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("-live")
+}
 
 #[derive(Debug)]
 pub enum GeminiError {

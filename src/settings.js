@@ -40,7 +40,23 @@ function applyTheme(theme) {
   }
 }
 
+// Same rule as gemini::is_live_model: the model name decides the mode, so a
+// model typed by hand below also shows the right button as selected.
+const isLiveModel = (model) => model.toLowerCase().includes("-live");
+
+function paintGeminiMode() {
+  const live = isLiveModel(providerModels.gemini);
+  el("gemini-mode-row").hidden = currentProvider !== "gemini";
+  for (const button of el("gemini-mode").children) {
+    button.classList.toggle("active", isLiveModel(button.dataset.model) === live);
+  }
+  el("gemini-mode-desc").textContent = live
+    ? "Streams your voice while you speak"
+    : "Sends the whole recording once you let go";
+}
+
 function paintProviderSettings() {
+  paintGeminiMode();
   for (const button of el("provider").children) {
     button.classList.toggle("active", button.dataset.provider === currentProvider);
   }
@@ -237,7 +253,15 @@ async function saveProviderModel() {
   const cfg = await invoke("get_settings");
   providerModels = { groq: cfg.groq_model, gemini: cfg.gemini_model };
   input.value = providerModels[currentProvider];
+  paintGeminiMode();
   el("status-text").textContent = "Transcription model updated";
+}
+for (const button of el("gemini-mode").children) {
+  button.onclick = async () => {
+    if (button.classList.contains("active")) return;
+    el("provider-model").value = button.dataset.model;
+    await saveProviderModel();
+  };
 }
 el("provider-model").onchange = saveProviderModel;
 el("provider-model").onkeydown = (event) => {

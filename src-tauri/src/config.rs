@@ -76,11 +76,7 @@ impl Default for Config {
 }
 
 pub fn from_json(text: &str) -> Config {
-    let mut config: Config = serde_json::from_str(text).unwrap_or_default();
-    if config.gemini_model == "gemini-3.5-transcribe" {
-        config.gemini_model = DEFAULT_GEMINI_MODEL.into();
-    }
-    config
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 pub fn to_json(cfg: &Config) -> String {
@@ -151,15 +147,15 @@ mod tests {
     }
 
     #[test]
-    fn saved_completed_audio_model_migrates_to_live() {
+    fn saved_completed_audio_model_is_kept() {
         let c = from_json(
             r#"{
                 "transcription_provider": "gemini",
-                "gemini_model": "gemini-3.5-transcribe"
+                "gemini_model": "gemini-transcribe-1"
             }"#,
         );
 
-        assert_eq!(c.gemini_model, "gemini-3.5-transcribe-live");
+        assert_eq!(c.gemini_model, "gemini-transcribe-1");
         assert!(c.show_live_transcript);
         assert_eq!(c.preroll_ms, DEFAULT_PREROLL_MS);
         assert_eq!(c.postroll_ms, DEFAULT_POSTROLL_MS);

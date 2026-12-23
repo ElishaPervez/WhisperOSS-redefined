@@ -7,7 +7,7 @@ use super::client::GeminiClient;
 use super::live::GeminiLive;
 use super::protocol::{audio_message, setup_message};
 use super::transcript_buffer::{ServerSignal, TranscriptBuffer};
-use super::{GeminiError, LiveConfig, PROD_WS_URL};
+use super::{is_live_model, GeminiError, LiveConfig, PROD_WS_URL};
 
 fn client(base: String) -> GeminiClient {
     GeminiClient::new(
@@ -16,6 +16,118 @@ fn client(base: String) -> GeminiClient {
         base,
         Duration::from_secs(2),
     )
+}
+
+/// Answers each connection with the next response; returns the request bodies.
+fn serve_http(
+    responses: Vec<(&'static str, &'static str)>,
+) -> (String, thread::JoinHandle<Vec<serde_json::Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        responses
+            .into_iter()
+            .map(|(status, body)| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let json = loop {
+                    let read = socket.read(&mut buffer).unwrap();
+                    assert!(read > 0, "request ended early");
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        if let Ok(json) = serde_json::from_str(body) {
+                            assert!(head.starts_with("POST /v1beta/interactions "));
+                            assert!(head.contains("x-goog-api-key: test-key"));
+                            break json;
+                        }
+                    }
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                json
+            })
+            .collect()
+    });
+    (format!("http://{address}"), server)
+}
+
+const COMPLETED: &str = r#"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":" Hello world. "}]}]}"#;
+
+fn recorded_client(base: String) -> GeminiClient {
+    GeminiClient::new(
+        "test-key".into(),
+        "gemini-transcribe-1".into(),
+        base,
+        Duration::from_secs(2),
+    )
+}
+
+#[test]
+fn only_live_models_stream() {
+    assert!(is_live_model("gemini-transcribe-live-1"));
+    assert!(is_live_model("gemini-3.5-transcribe-live"));
+    assert!(!is_live_model("gemini-transcribe-1"));
+    assert!(!is_live_model("gemini-3.5-transcribe"));
+}
+
+#[test]
+fn recorded_transcription_sends_whole_wav_and_preferences() {
+    let (base, server) = serve_http(vec![("200 OK", COMPLETED)]);
+    let text = recorded_client(base)
+        .transcribe(b"RIFF", &["WhisperOSS".into()], true)
+        .unwrap();
+    assert_eq!(text, "Hello world.");
+
+    let request = &server.join().unwrap()[0];
+    assert_eq!(request["model"], "gemini-transcribe-1");
+    assert_eq!(request["store"], false);
+    assert_eq!(
+        request["input"],
+        serde_json::json!([{ "type": "audio", "data": "UklGRg==", "mime_type": "audio/wav" }])
+    );
+    assert_eq!(
+        request["generation_config"]["transcription_config"],
+        serde_json::json!({ "mode": "smart", "custom_vocabulary": ["WhisperOSS"] })
+    );
+}
+
+#[test]
+fn recorded_transcription_retries_a_server_error_once() {
+    let (base, server) = serve_http(vec![
+        ("503 Service Unavailable", "{}"),
+        ("200 OK", COMPLETED),
+    ]);
+    let text = recorded_client(base).transcribe(b"RIFF", &[], false).unwrap();
+    assert_eq!(text, "Hello world.");
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
+fn recorded_transcription_reports_a_bad_key_without_retrying() {
+    // Only one response is served, so a retry would surface as Network.
+    let (base, _server) = serve_http(vec![(
+        "400 Bad Request",
+        r#"{"error":{"message":"API key not valid."}}"#,
+    )]);
+    assert!(matches!(
+        recorded_client(base).transcribe(b"RIFF", &[], false),
+        Err(GeminiError::Unauthorized)
+    ));
+}
+
+#[test]
+fn recorded_transcription_rejects_an_unfinished_interaction() {
+    let (base, _server) = serve_http(vec![("200 OK", r#"{"status":"failed"}"#)]);
+    assert!(matches!(
+        recorded_client(base).transcribe(b"RIFF", &[], false),
+        Err(GeminiError::Server(_))
+    ));
 }
 
 #[test]

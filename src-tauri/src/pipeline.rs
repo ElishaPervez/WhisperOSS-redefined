@@ -33,13 +33,12 @@ fn capture_route(
 ) -> CaptureRoute {
     match provider {
         config::TranscriptionProvider::Groq => CaptureRoute::Buffered,
+        config::TranscriptionProvider::Gemini if !gemini::is_live_model(&model) => {
+            CaptureRoute::Buffered
+        }
         config::TranscriptionProvider::Gemini => CaptureRoute::Gemini(gemini::LiveConfig {
             key,
-            model: if model == "gemini-3.5-transcribe" {
-                config::DEFAULT_GEMINI_MODEL.into()
-            } else {
-                model
-            },
+            model,
             vocabulary,
             smart: matches!(formatting, Formatting::Ai),
         }),
@@ -52,7 +51,8 @@ struct ActiveCapture {
     formatting: Formatting,
     vocabulary: Vec<String>,
     groq_model: String,
-    /// The Live utterance this capture streams into (Gemini only).
+    gemini_model: String,
+    /// The Live utterance this capture streams into (Gemini live models only).
     live: Option<gemini::UtteranceId>,
 }
 
@@ -198,6 +198,7 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                         formatting,
                         vocabulary: vocabulary.clone(),
                         groq_model,
+                        gemini_model: gemini_model.clone(),
                         live: None,
                     };
                     match capture_route(provider, key, gemini_model, vocabulary, formatting) {
@@ -365,10 +366,10 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                             return;
                         }
 
-                        let wav =
-                            (capture.provider == config::TranscriptionProvider::Groq).then(|| {
-                                dsp::encode_wav_mono16(&dsp::resample_to_16k(&samples, rate), 16_000)
-                            });
+                        // Everything that did not stream live sends the whole take.
+                        let wav = capture.live.is_none().then(|| {
+                            dsp::encode_wav_mono16(&dsp::resample_to_16k(&samples, rate), 16_000)
+                        });
                         let live_result = capture.live.map(|id| gemini_live.finish(id));
 
                         enum ProviderFailure {
@@ -398,8 +399,29 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                                 result
                             }
                             config::TranscriptionProvider::Gemini => {
-                                match live_result.expect("Gemini capture has Live result") {
-                                    Ok(receiver) => receiver
+                                match live_result {
+                                    None => {
+                                        let key = refreshed_provider_key(
+                                            &state.gemini_key,
+                                            keys::Provider::Gemini,
+                                        );
+                                        // Long takes need longer to upload.
+                                        let timeout =
+                                            REQUEST_TIMEOUT + Duration::from_millis(held_ms / 4);
+                                        gemini::GeminiClient::new(
+                                            key,
+                                            capture.gemini_model,
+                                            gemini::PROD_BASE_URL.to_string(),
+                                            timeout,
+                                        )
+                                        .transcribe(
+                                            &wav.expect("recorded Gemini capture has WAV audio"),
+                                            &capture.vocabulary,
+                                            matches!(capture.formatting, Formatting::Ai),
+                                        )
+                                        .map_err(ProviderFailure::Gemini)
+                                    }
+                                    Some(Ok(receiver)) => receiver
                                         .recv_timeout(Duration::from_secs(70))
                                         .map(|outcome| {
                                             live_detail =
@@ -412,7 +434,7 @@ pub fn start(app: tauri::AppHandle, state: crate::state::AppState) {
                                             ))
                                         })
                                         .map_err(ProviderFailure::Gemini),
-                                    Err(error) => Err(ProviderFailure::Gemini(error)),
+                                    Some(Err(error)) => Err(ProviderFailure::Gemini(error)),
                                 }
                             }
                         };
@@ -598,18 +620,15 @@ fn on_fallback_device(wanted: &Option<String>, active: &Option<String>) -> bool 
 
 pub fn sync_gemini_prewarm(state: &crate::state::AppState) {
     let cfg = state.config.lock().unwrap();
-    if cfg.transcription_provider == config::TranscriptionProvider::Gemini {
+    if cfg.transcription_provider == config::TranscriptionProvider::Gemini
+        && gemini::is_live_model(&cfg.gemini_model)
+    {
         let key = refreshed_provider_key(&state.gemini_key, keys::Provider::Gemini);
         if !key.is_empty() {
             let formatting = formatting_mode(cfg.use_formatter, cfg.casual_mode);
-            let model = if cfg.gemini_model == "gemini-3.5-transcribe" {
-                config::DEFAULT_GEMINI_MODEL.into()
-            } else {
-                cfg.gemini_model.clone()
-            };
             state.gemini_live.warm(Some(gemini::LiveConfig {
                 key,
-                model,
+                model: cfg.gemini_model.clone(),
                 vocabulary: cfg.vocabulary.clone(),
                 smart: matches!(formatting, Formatting::Ai),
             }));
@@ -691,6 +710,18 @@ mod tests {
         assert_eq!(config.model, "gemini-3.5-transcribe-live");
         assert_eq!(config.vocabulary, vec!["WhisperOSS"]);
         assert!(config.smart);
+    }
+
+    #[test]
+    fn gemini_non_live_model_is_recorded_then_sent() {
+        let route = capture_route(
+            crate::config::TranscriptionProvider::Gemini,
+            "secret".into(),
+            "gemini-transcribe-1".into(),
+            Vec::new(),
+            Formatting::Raw,
+        );
+        assert!(matches!(route, CaptureRoute::Buffered));
     }
 
     #[test]

@@ -5,7 +5,7 @@ Dictation for Windows. Hold Ctrl+Win in any app, speak, and release. Your words 
 ## How it works
 
 - Hold Ctrl+Win and a small pill appears at the bottom of the screen with live audio bars.
-- Speak, then release. The recording is transcribed by the provider selected in Settings and pasted at your cursor. When using Google Gemini Live, live text preview streams directly into the overlay as you speak.
+- Speak, then release. The recording is transcribed by the provider selected in Settings and pasted at your cursor. When using Google Gemini Live, live text preview streams directly into the overlay as you speak. Gemini's "After release" mode instead sends the whole recording to Gemini Transcribe 1 once you let go.
 - Optional AI formatting cleans punctuation and paragraph breaks. Casual mode gives lowercase with light emoji.
 
 ## Privacy
