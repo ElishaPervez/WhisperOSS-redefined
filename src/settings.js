@@ -55,8 +55,19 @@ function paintGeminiMode() {
     : "Sends the whole recording once you let go";
 }
 
+// One saved setting, two meanings: Gemini gets mode "smart" in the same
+// request, Groq gets a separate cleanup pass.
+function paintFormatterText() {
+  const gemini = currentProvider === "gemini";
+  el("formatter-label").textContent = gemini ? "Smart mode" : "AI formatting";
+  el("formatter-desc").textContent = gemini
+    ? "Applies spoken corrections, removes filler words and formats text. Needs Casual mode off"
+    : "Cleans punctuation and paragraph breaks";
+}
+
 function paintProviderSettings() {
   paintGeminiMode();
+  paintFormatterText();
   for (const button of el("provider").children) {
     button.classList.toggle("active", button.dataset.provider === currentProvider);
   }
@@ -406,7 +417,11 @@ function renderDictationDetail(d, isNewest) {
   meta.appendChild(document.createTextNode(`${clock(d.at_unix_ms)} · `));
   meta.appendChild(outcome);
   if (d.error) meta.appendChild(document.createTextNode(` (${d.error})`));
-  const parts = [PROVIDER_NAMES[d.provider] || d.provider, MODE_NAMES[d.mode] || d.mode];
+  const smart = d.provider === "gemini" && d.mode === "ai";
+  const parts = [
+    PROVIDER_NAMES[d.provider] || d.provider,
+    smart ? "Smart mode" : MODE_NAMES[d.mode] || d.mode,
+  ];
   if (d.words) parts.push(`${d.words} word${d.words === 1 ? "" : "s"}`);
   meta.appendChild(document.createTextNode(` · ${parts.join(" · ")}`));
 

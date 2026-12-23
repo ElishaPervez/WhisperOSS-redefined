@@ -54,7 +54,8 @@ cargo test
 | Live preview | Streams real-time speech preview into the overlay (Gemini Live) |
 | Pre-roll buffer | Audio captured before hotkey press (100–1000 ms) to avoid clipped first words |
 | Post-roll buffer | Audio captured after hotkey release (100–1000 ms) to avoid clipped trailing words |
-| AI formatting | Cleans punctuation and paragraph breaks |
+| Smart mode (Gemini) | Applies spoken corrections, removes filler words and formats text; needs Casual mode off |
+| AI formatting (Groq) | Cleans punctuation and paragraph breaks |
 | Casual mode | Lowercase, light emoji |
 | Microphone | Input device used while dictating |
 | Theme | Auto, light, or dark |
